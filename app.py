@@ -405,14 +405,14 @@ def get_flights():
     """airplanes.live + OpenSky Network 두 API 병합, ICAO hex로 중복 제거"""
     seen = {}   # icao24 → 데이터 (중복 제거용)
 
-    # ── 1. airplanes.live ──
+    # ── 1. adsb.lol (airplanes.live와 스키마 동일, 클라우드 IP 차단 없음) ──
     try:
         r = requests.get(
-            "https://api.airplanes.live/v2/point/34.5/127.5/600",
+            "https://api.adsb.lol/v2/point/34.5/127.5/600",
             headers={"User-Agent": "SkyWatch/3.0 (Korea Air Traffic Monitor)"},
             timeout=15
         )
-        print(f"[airplanes.live] status={r.status_code} deny={r.headers.get('x-deny-reason','')}")
+        print(f"[adsb.lol] status={r.status_code} deny={r.headers.get('x-deny-reason','')}")
         if r.status_code == 200:
             for ac in r.json().get("ac", []):
                 lat = ac.get("lat")
@@ -440,7 +440,7 @@ def get_flights():
                     ac.get("dest", "") or ac.get("to", ""),    # 14: 도착공항 IATA
                 ]
     except Exception as e:
-        print("airplanes.live 오류:", e)
+        print("adsb.lol 오류:", e)
 
     # ── 2. OpenSky Network (한반도 bbox) ──
     try:
@@ -460,7 +460,7 @@ def get_flights():
                 lat  = s[6]
                 if lat is None or lon is None:
                     continue
-                # airplanes.live에 이미 있으면 스킵 (더 정확한 데이터 우선)
+                # adsb.lol에 이미 있으면 스킵 (더 정확한 데이터 우선)
                 if icao in seen:
                     continue
                 # 지도 관심 영역 밖이면 스킵 (너무 먼 데이터 제외)
@@ -752,59 +752,89 @@ def get_delayed_flights():
     """전체 지연·결항 조회"""
     return get_airport_delays("")
 
+@st.cache_data(ttl=300)
 def get_fids_flights(airport_keyword, max_rows=15):
-    """공항 전체 출도착 현황 조회 (FIDS 전광판용)"""
+    """공항 전체 출도착 현황 조회 (FIDS 전광판용)
+    한국공항공사_실시간 항공운항 현황 정보 상세 조회 서비스 (odcloud)
+      GET https://api.odcloud.kr/api/FlightStatusListDTL/v1/getFlightStatusListDetail
+      응답: {data:[{AIR_FLN, AIRLINE_KOREAN, IO, STD, ETD, RMK_KOR,
+                    AIRPORT, CITY, GATE, BOARDING_KOR, ...}]}
+    """
     results = []
-    today = time.strftime("%Y%m%d")
-    urls = [
-        ("http://apis.data.go.kr/B551177/StatusOfPassengerFlightsOdp/getPassengerDeparturesDump", "출발"),
-        ("http://apis.data.go.kr/B551177/StatusOfPassengerFlightsOdp/getPassengerArrivalsDump", "도착"),
-    ]
-    for url, direction in urls:
-        params = {
+    url = "https://api.odcloud.kr/api/FlightStatusListDTL/v1/getFlightStatusListDetail"
+    try:
+        r = requests.get(url, params={
             "serviceKey": DATA_GO_KR_KEY,
-            "pageNo": 1, "numOfRows": 50,
-            "type": "json", "date": today
-        }
+            "page": 1,
+            "perPage": 200,
+            "returnType": "JSON",
+        }, timeout=10)
+
+        text = (r.text or "").strip()
+        if not text:
+            print("[FIDS] 빈 응답")
+            return []
+
+        # odcloud 인증 실패는 JSON 에러 객체로 옴 (예: {"code":"...","msg":"..."})
         try:
-            r = requests.get(url, params=params, timeout=8)
-            if not r.text or not r.text.strip():
-                continue
             data = r.json()
-            items = data.get("response", {}).get("body", {}).get("items", {})
-            if not items:
-                continue
-            item_list = items.get("item", [])
-            if not item_list:
-                continue
-            if isinstance(item_list, dict):
-                item_list = [item_list]
-            for item in item_list:
-                airport = item.get("airport", "") or item.get("airportKorean", "") or ""
-                if airport_keyword and airport_keyword not in airport:
-                    continue
-                remark = item.get("remark", "") or item.get("remarkKorean", "") or ""
-                sched = str(item.get("scheduleDateTime", "") or item.get("std", "") or "")
-                sched_fmt = f"{sched[8:10]}:{sched[10:12]}" if len(sched) >= 12 else sched
-                is_cancel = any(kw in str(remark) for kw in ["결항","Cancel","취소"])
-                is_delay  = any(kw in str(remark) for kw in ["지연","Delay"])
-                if remark and not any(kw in remark for kw in ["정상","운항","출발","도착"]):
-                    status = "🚫 결항" if is_cancel else ("🕐 지연" if is_delay else "✅ 정상")
-                else:
-                    status = "✅ 정상"
-                results.append({
-                    "direction": direction,
-                    "flight_id": item.get("flightId", "—"),
-                    "airline":   item.get("airline", "") or item.get("airlineKorean", ""),
-                    "airport":   airport,
-                    "sched":     sched_fmt,
-                    "remark":    remark or "정상 운항",
-                    "status":    status,
-                    "is_cancel": is_cancel,
-                    "is_delay":  is_delay,
-                })
         except Exception:
-            pass
+            print(f"[FIDS] 비정상 응답: {text[:150]}")
+            return []
+
+        if r.status_code != 200 or "data" not in data:
+            print(f"[FIDS] 에러 status={r.status_code} body={str(data)[:150]}")
+            return []
+
+        rows = data.get("data", []) or []
+        print(f"[FIDS] {len(rows)}건 수신")
+
+        for it in rows:
+            airport = it.get("AIRPORT", "") or ""
+            if airport_keyword and airport_keyword not in airport:
+                continue
+
+            # IO: 출발/도착 구분 (O/D 또는 출발/도착 또는 I/O 모두 방어적 처리)
+            io = str(it.get("IO", "")).strip().upper()
+            if io in ("O", "D", "출발", "DEP"):
+                direction = "출발"
+            elif io in ("I", "A", "도착", "ARR"):
+                direction = "도착"
+            else:
+                direction = "출발" if "출발" in io else "도착"
+
+            remark = it.get("RMK_KOR", "") or ""
+            std = str(it.get("STD", "") or "")
+            etd = str(it.get("ETD", "") or "")
+            sched_src = etd or std  # 변경시각 우선, 없으면 예정시각
+            sched_fmt = (
+                f"{sched_src[8:10]}:{sched_src[10:12]}"
+                if len(sched_src) >= 12 else
+                (f"{sched_src[:2]}:{sched_src[2:4]}" if len(sched_src) == 4 else sched_src)
+            )
+
+            is_cancel = any(kw in str(remark) for kw in ["결항", "취소", "Cancel"])
+            is_delay  = any(kw in str(remark) for kw in ["지연", "Delay"])
+            if remark and not any(kw in remark for kw in ["정상", "운항", "출발", "도착", "On Time"]):
+                status = "🚫 결항" if is_cancel else ("🕐 지연" if is_delay else "✅ 정상")
+            else:
+                status = "✅ 정상"
+
+            results.append({
+                "direction": direction,
+                "flight_id": it.get("AIR_FLN", "—") or "—",
+                "airline":   it.get("AIRLINE_KOREAN", "") or it.get("AIRLINE_ENGLISH", ""),
+                "airport":   airport,
+                "sched":     sched_fmt,
+                "remark":    remark or "정상 운항",
+                "status":    status,
+                "is_cancel": is_cancel,
+                "is_delay":  is_delay,
+            })
+    except Exception as e:
+        print(f"[FIDS] 호출 오류: {e}")
+        return []
+
     results.sort(key=lambda x: x["sched"])
     return results[:max_rows]
 
@@ -1495,35 +1525,36 @@ var planes = {{}};
 var selectedCallsign = '';
 var routeLayer = null;
 
-// ── JS 직접 OpenSky fetch (CORS 허용) ──
+// ── JS 직접 adsb.lol fetch (CORS 허용, 클라우드 차단 없음) ──
 function fetchFlightsFromBrowser() {{
-    var url = 'https://opensky-network.org/api/states/all?lamin=33&lomin=124&lamax=39&lomax=132';
+    var url = 'https://api.adsb.lol/v2/point/34.5/127.5/600';
     fetch(url)
     .then(function(r) {{ return r.json(); }})
     .then(function(data) {{
-        var states = data.states || [];
-        if(states.length === 0) return;
-        console.log('[JS OpenSky] 수신:', states.length, '대');
+        var acList = data.ac || [];
+        if(acList.length === 0) return;
+        console.log('[JS adsb.lol] 수신:', acList.length, '대');
         var newFlights = [];
-        states.forEach(function(s) {{
-            if(!s || s.length < 11 || !s[5] || !s[6]) return;
-            var lat = parseFloat(s[6]);
-            var lon = parseFloat(s[5]);
+        acList.forEach(function(ac) {{
+            if(ac.lat == null || ac.lon == null) return;
+            var lat = parseFloat(ac.lat);
+            var lon = parseFloat(ac.lon);
             if(lat < 33 || lat > 39 || lon < 124 || lon > 132) return;
-            var alt_m = parseFloat(s[7]) || 0;
-            var on_ground = !!s[8];
-            var spd_kmh = Math.round((parseFloat(s[9]) || 0) * 3.6);
-            var icao = (s[0] || '').toLowerCase();
+            var onGround = (ac.alt_baro === 'ground');
+            var altM = onGround ? 0 : (parseFloat(ac.alt_baro) || 0) * 0.3048;
+            var spdKmh = Math.round((parseFloat(ac.gs) || 0) * 1.852);
+            var icao = (ac.hex || '').toLowerCase();
             newFlights.push({{
-                callsign: (s[1] || '').trim() || '미확인',
-                country: s[2] || '',
+                callsign: (ac.flight || '').trim() || '미확인',
+                country: ac.r || '',
                 lat: lat, lon: lon,
-                altitude: alt_m,
-                speed: spd_kmh,
-                heading: parseFloat(s[10]) || 0,
-                on_ground: on_ground,
-                desc: '', icao: icao, reg: '',
-                orig: '', dest: '',
+                altitude: altM,
+                speed: spdKmh,
+                heading: parseFloat(ac.track) || 0,
+                on_ground: onGround,
+                desc: ac.desc || '', icao: icao, reg: ac.r || '',
+                orig: ac.orig || ac.from || '',
+                dest: ac.dest || ac.to || '',
                 origName: '', destName: '',
                 origLat: null, origLon: null,
                 destLat: null, destLon: null,
@@ -1536,10 +1567,10 @@ function fetchFlightsFromBrowser() {{
                 if(!existing[f.icao]) flightsData.push(f);
             }});
             updateFlights(flightsData);
-            console.log('[JS OpenSky] 총:', flightsData.length, '대');
+            console.log('[JS adsb.lol] 총:', flightsData.length, '대');
         }}
     }})
-    .catch(function(e) {{ console.log('[JS OpenSky] 오류:', e); }});
+    .catch(function(e) {{ console.log('[JS adsb.lol] 오류:', e); }});
 }}
 
 // 지도 로드 후 JS fetch 실행

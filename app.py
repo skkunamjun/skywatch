@@ -4,6 +4,12 @@ import time
 import json
 import os
 import math
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from flight_id import candidate_callsigns, normalize_flight_id
+
+KST = ZoneInfo("Asia/Seoul")
 
 # Streamlit Cloud는 st.secrets, 로컬은 .env 파일 사용
 try:
@@ -674,8 +680,8 @@ def _load_tago_flights_cache():
                 items = [items]
 
             for it in (items or []):
-                # 문서 기준 응답 필드: vihicleId (편명)
-                vid = (it.get("vihicleId") or "").strip().upper()
+                # 문서 기준 응답 필드: vihicleId (편명). ICAO 콜사인도 매칭되도록 정규화.
+                vid = normalize_flight_id(it.get("vihicleId") or "")
                 if vid and vid not in result:
                     result[vid] = it
 
@@ -693,59 +699,78 @@ def _load_tago_flights_cache():
 def search_flight_info(callsign):
     """편명(vihicleId)으로 TAGO 캐시 검색"""
     cache = _load_tago_flights_cache()
-    item  = cache.get(callsign.strip().upper())
+    item  = cache.get(normalize_flight_id(callsign))
     return [item] if item else []
 
 
+GW_ARRIVAL_URL = "https://apis.data.go.kr/B551178/flight-status/arrival"
+
 def get_airport_delays(airport_keyword):
     """특정 공항의 지연·결항 편 조회
-    ※ 한국공항공사 B551177 API 사용
-    ※ 현재 작동 중 - 기상 악화 시 지연·결항 정보 제공
+    ※ 한국공항공사_실시간 항공기 운항정보 조회_GW API 사용 (B551177은 폐기됨)
     """
     results = []
+    airport_code = None
+    for ap in AIRPORTS:
+        if airport_keyword and (airport_keyword == ap["keyword"] or airport_keyword in ap["name"]):
+            airport_code = ap["iata"]
+            break
+    if not airport_code:
+        return results
+
     today = time.strftime("%Y%m%d")
-    urls = [
-        ("http://apis.data.go.kr/B551177/StatusOfPassengerFlightsOdp/getPassengerDeparturesDump", "출발"),
-        ("http://apis.data.go.kr/B551177/StatusOfPassengerFlightsOdp/getPassengerArrivalsDump", "도착"),
-    ]
-    for url, direction in urls:
+    all_items = []
+    page_no = 1
+    while page_no <= 5:
         params = {
-            "serviceKey": DATA_GO_KR_KEY,
-            "pageNo": 1, "numOfRows": 100,
-            "type": "json", "date": today
+            "serviceKey": DATA_GO_KR_KEY, "pageNo": page_no, "numOfRows": 100,
+            "searchday": today, "airport_code": airport_code, "line": "D", "type": "json",
         }
         try:
-            r = requests.get(url, params=params, timeout=8)
-            if not r.text or not r.text.strip():
-                continue
-            try:
-                data = r.json()
-            except Exception:
-                continue
-            items = data.get("response", {}).get("body", {}).get("items", {})
-            if not items:
-                continue
-            item_list = items.get("item", [])
-            if not item_list:
-                continue
+            r = requests.get(GW_ARRIVAL_URL, params=params, timeout=8)
+            if r.status_code != 200:
+                print(f"[GW API] 호출 실패: status={r.status_code}")
+                break
+            text = r.text.strip()
+            if not text:
+                break
+            if text.startswith("<"):
+                print(f"[GW API] XML 에러 응답: {text[:150]}")
+                break
+            data = r.json()
+            if "OpenAPI_ServiceResponse" in data:
+                header = data["OpenAPI_ServiceResponse"].get("cmmMsgHeader", {})
+                print(f"[GW API] 오류(code={header.get('returnReasonCode')}): "
+                      f"{header.get('returnAuthMsg') or header.get('errMsg')}")
+                break
+            body = data.get("response", {}).get("body", {})
+            total_count = body.get("totalCount")
+            item_list = body.get("items", {})
+            if isinstance(item_list, dict):
+                item_list = item_list.get("item", [])
             if isinstance(item_list, dict):
                 item_list = [item_list]
-            for item in item_list:
-                remark = item.get("remark", "") or item.get("remarkKorean", "") or ""
-                airport = item.get("airport", "") or item.get("airportKorean", "") or ""
-                if airport_keyword and airport_keyword not in airport:
-                    continue
-                if any(kw in str(remark) for kw in ["지연", "결항", "Delay", "Cancel", "취소"]):
-                    results.append({
-                        "direction": direction,
-                        "flight_id": item.get("flightId", ""),
-                        "airline": item.get("airline", "") or item.get("airlineKorean", ""),
-                        "airport": airport,
-                        "sched": item.get("scheduleDateTime", "") or item.get("std", ""),
-                        "remark": remark
-                    })
-        except Exception:
-            pass  # 조용히 실패
+            if not item_list:
+                break
+            all_items.extend(item_list)
+            if not total_count or len(all_items) >= total_count:
+                break
+            page_no += 1
+        except Exception as e:
+            print(f"[GW API] 호출 예외: {e}")
+            break
+
+    for item in all_items:
+        remark = item.get("rmkKor", "") or ""
+        if any(kw in str(remark) for kw in ["지연", "결항", "Delay", "Cancel", "취소"]):
+            results.append({
+                "direction": "도착",
+                "flight_id": item.get("flightid", ""),
+                "airline": item.get("airline", ""),
+                "airport": item.get("arrAirport", ""),
+                "sched": item.get("scheduledatetime", ""),
+                "remark": remark,
+            })
     return results
 
 def get_delayed_flights():
@@ -1027,7 +1052,7 @@ if airborne:
 else:
     avg_alt = avg_spd = 0
 
-now_str = time.strftime('%Y.%m.%d %H:%M')
+now_str = datetime.now(KST).strftime('%Y.%m.%d %H:%M')
 
 st.markdown(f"""
 <div class="sky-header">
@@ -2310,8 +2335,10 @@ def bottom_panel():
             st.session_state["_last_searched"] = callsign_input
             with st.spinner("검색 중..."):
                 _fl = st.session_state.get("_flights_cache", [])
+                # IATA("KE1059")/ICAO("KAL1059") 어느 쪽으로 입력해도 매칭되도록 후보 콜사인 확장
+                _search_candidates = set(candidate_callsigns(callsign_input)) | {callsign_input.strip().upper()}
                 current_flight = next(
-                    (f for f in _fl if f[1] and f[1].strip().upper() == callsign_input.strip().upper()),
+                    (f for f in _fl if f[1] and f[1].strip().upper() in _search_candidates),
                     None
                 )
                 if current_flight:
@@ -2764,6 +2791,6 @@ st.markdown("---")
 st.markdown(f"""
 <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.72rem;color:#4a6080;padding:4px 0;">
     <div>✈️ 항공: <a href="https://airplanes.live" style="color:#4a6080;">airplanes.live</a> &nbsp;|&nbsp; 🌤️ 기상청 초단기예보 &nbsp;|&nbsp; 🛫 국토교통부 공공데이터 &nbsp;|&nbsp; 🏢 인천·한국공항공사</div>
-    <div>🕐 {time.strftime("%H:%M:%S")} KST &nbsp;|&nbsp; SkyWatch v3.0</div>
+    <div>🕐 {datetime.now(KST).strftime("%H:%M:%S")} KST &nbsp;|&nbsp; SkyWatch v3.0</div>
 </div>
 """, unsafe_allow_html=True)

@@ -46,6 +46,10 @@ html, body, [class*="css"] {
     background: linear-gradient(135deg, #0a0e1a 0%, #0d1b2a 50%, #0a0e1a 100%);
     color: #e0e6f0;
 }
+/* 지도: 화면 폭 전체 + 화면 높이 75% (지도 iframe은 st.components.v1.html 하나뿐) */
+.block-container { padding: 4rem 1rem 1rem 1rem !important; max-width: 100% !important; }
+.block-container .sky-header { margin-bottom: 0.5rem; padding-top: 14px; padding-bottom: 14px; }
+iframe[srcdoc] { height: 75vh !important; }
 .sky-header {
     background: linear-gradient(90deg, #0d1b2a, #1a3a5c);
     border-bottom: 1px solid #1e3a5f;
@@ -730,6 +734,72 @@ def get_delayed_flights():
     """전체 지연·결항 조회"""
     return get_airport_delays("")
 
+GW_STATUS_URL = "https://apis.data.go.kr/B551178/flight-status/"  # + "depart" / "arrival"
+
+def _fetch_gw_status(kind, airport_code, searchday):
+    """GW flight-status 한 공항의 국내선 출발(depart)/도착(arrival) 전체 (collect_eta.py 방식, 최대 5페이지)"""
+    items = []
+    for page_no in range(1, 6):
+        r = requests.get(GW_STATUS_URL + kind, params={
+            "serviceKey": DATA_GO_KR_KEY, "pageNo": page_no, "numOfRows": 100,  # 100 초과 시 서버 오류
+            "searchday": searchday, "airport_code": airport_code, "line": "D", "type": "json",
+        }, timeout=10)
+        body = r.json().get("response", {}).get("body", {})
+        page_items = body.get("items", {})
+        if isinstance(page_items, dict):
+            page_items = page_items.get("item", [])
+        if isinstance(page_items, dict):
+            page_items = [page_items]
+        if not page_items:
+            break
+        items.extend(page_items)
+        if len(items) >= (body.get("totalCount") or 0):
+            break
+    return items
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_gw_schedule():
+    """김포·제주 출발/도착편 → {정규화 편명: 운항정보}. 같은 편명이 여러 건이면 현재 시각에 가장 가까운 편"""
+    now = datetime.now(KST)
+    searchday = now.strftime("%Y%m%d")
+    by_route = {}
+    for kind in ("depart", "arrival"):
+        for ap in ("GMP", "CJU"):
+            try:
+                items = _fetch_gw_status(kind, ap, searchday)
+            except Exception as e:
+                print(f"[GW status] {kind} {ap} 실패: {e}")
+                continue
+            for it in items:
+                if it.get("codeshare") == "Y":
+                    continue
+                fid = normalize_flight_id(it.get("flightid") or "")
+                dep = it.get("depAirportCode") or ""
+                arr = it.get("arrAirportCode") or it.get("arrvAirportCode") or ""  # depart 응답은 arrvAirportCode
+                rec = by_route.setdefault((fid, dep, arr), {
+                    "flightNo": fid, "airline": it.get("airline") or "",
+                    "depCode": dep, "depName": it.get("depAirport") or "",
+                    "arrCode": arr, "arrName": it.get("arrAirport") or "",
+                })
+                side = "dep" if kind == "depart" else "arr"
+                rec[side + "Plan"] = it.get("scheduledatetime") or ""
+                rec[side + "Est"]  = it.get("estimateddatetime") or ""
+                rec[side + "Rmk"]  = it.get("rmkKor") or ""
+
+    def gap_sec(rec):
+        t = rec.get("depPlan") or rec.get("arrPlan") or ""
+        try:
+            return abs((datetime.strptime(t, "%Y%m%d%H%M") - now.replace(tzinfo=None)).total_seconds())
+        except ValueError:
+            return float("inf")
+
+    schedule = {}
+    for rec in by_route.values():
+        if rec["flightNo"] not in schedule or gap_sec(rec) < gap_sec(schedule[rec["flightNo"]]):
+            schedule[rec["flightNo"]] = rec
+    print(f"[GW status] 김포·제주 운항편 {len(schedule)}편 로딩")
+    return schedule
+
 @st.cache_data(ttl=300)
 def get_fids_flights(airport_keyword, max_rows=15):
     """공항 전체 출도착 현황 조회 (FIDS 전광판용)
@@ -1022,11 +1092,7 @@ st.markdown(f"""
     <div style="font-size:2.2rem;filter:drop-shadow(0 0 8px #4fc3f7);">✈️</div>
     <div style="flex:1;">
         <h1>SKYWATCH</h1>
-        <span>한반도 실시간 항공·기상 통합 모니터링 &nbsp;|&nbsp; {now_str} KST</span>
-    </div>
-    <div style="background:rgba(79,195,247,0.1);border:1px solid #1e4976;border-radius:8px;padding:6px 14px;text-align:center;">
-        <div style="font-size:0.65rem;color:#7ab3d4;letter-spacing:1px;">DATA SOURCE</div>
-        <div style="font-size:0.72rem;color:#4fc3f7;">adsb.lol · 기상청 · 국토부</div>
+        <span>총 <b>{len(flights)}</b>대 &nbsp;·&nbsp; 공중 {len(airborne)} / 지상 {len(on_ground)} &nbsp;·&nbsp; 출처 adsb.lol / 한국공항공사 &nbsp;·&nbsp; {now_str} KST</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -1064,44 +1130,6 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ── 지도 ──
-
-# ── 0 Layer: 전체 항공기 현황 ──
-st.markdown("---")
-st.markdown('<div class="section-title">📡 전체 항공기 현황</div>', unsafe_allow_html=True)
-st.markdown(f"""
-<div class="dash-grid">
-    <div class="dash-card" style="--accent:#4fc3f7;">
-        <div class="dv">{len(flights)}</div>
-        <div class="dl">총 추적</div>
-        <div class="ds">adsb.lol · 60초 갱신</div>
-    </div>
-    <div class="dash-card" style="--accent:#81c784;">
-        <div class="dv">{len(airborne)}</div>
-        <div class="dl">공중 비행</div>
-        <div class="ds">현재 비행 중</div>
-    </div>
-    <div class="dash-card" style="--accent:#ffb74d;">
-        <div class="dv">{len(on_ground)}</div>
-        <div class="dl">지상 대기</div>
-        <div class="ds">공항 계류 중</div>
-    </div>
-    <div class="dash-card" style="--accent:#ce93d8;">
-        <div class="dv">{len(identified)}</div>
-        <div class="dl">편명 식별</div>
-        <div class="ds">ADS-B 수신</div>
-    </div>
-    <div class="dash-card" style="--accent:#80cbc4;">
-        <div class="dv">{avg_alt:,.0f}m</div>
-        <div class="dl">평균 고도</div>
-        <div class="ds">{avg_alt*3.28084:,.0f} ft</div>
-    </div>
-    <div class="dash-card" style="--accent:#f48fb1;">
-        <div class="dv">{avg_spd:.0f}</div>
-        <div class="dl">평균 속도</div>
-        <div class="ds">km/h</div>
-    </div>
-</div>
-""", unsafe_allow_html=True)
 
 # ── AI 기상·운항 종합 분석 패널 (fragment - 독립 렌더링) ──
 @st.fragment
@@ -1158,13 +1186,8 @@ def ai_analysis_panel():
 
 # ai_analysis_panel()  # 데모: ANTHROPIC_API_KEY 없음 → 화면에서 숨김
 
-st.markdown('<div class="section-title">🗺️ 실시간 항공 레이더 &nbsp;<span style="font-size:0.72rem;color:#5a8aaa;font-weight:400;">Korea Air Traffic Monitor</span></div>', unsafe_allow_html=True)
-
-col_t1, col_t2 = st.columns(2)
 show_weather = False   # 기상 라벨 지도에서 제거
 show_alert_toggle = False
-with col_t1: show_wind = st.toggle("💨 바람 흐름", value=True)
-with col_t2: show_rain = st.toggle("🌧️ 강수 구역", value=True)
 
 # JS → Python 클릭 감지용 query param
 clicked_from_url = st.query_params.get("flight", "")
@@ -1187,11 +1210,13 @@ DOMESTIC_IATA = set(AIRPORT_COORDS.keys())
 def apt_ko(code):
     return AIRPORT_KO.get(str(code).upper(), code or "")
 
+gw_schedule = get_gw_schedule()
 flights_js = []
 for f in flights:
     try:
         lat, lon = f[6], f[5]
         if lat is None or lon is None: continue
+        flight_no = normalize_flight_id(f[1]) if f[1] else ""
         orig_iata = (f[13] if len(f) > 13 else "") or ""
         dest_iata = (f[14] if len(f) > 14 else "") or ""
         orig_info = AIRPORT_COORDS.get(orig_iata.upper(), {})
@@ -1216,9 +1241,13 @@ for f in flights:
             "origLon": orig_info.get("lon"),
             "destLat": dest_info.get("lat"),
             "destLon": dest_info.get("lon"),
+            # 한국공항공사 GW 운항정보 (김포·제주 출도착편만, 없으면 None)
+            "flightNo": flight_no,
+            "gw": gw_schedule.get(flight_no),
         })
     except:
         pass
+print(f"[GW status] ADS-B 매칭 {sum(1 for x in flights_js if x['gw'])}편 / 전체 {len(flights_js)}대")
 
 weather_js = []
 for w in weather_data:
@@ -1330,7 +1359,7 @@ map_html = f"""
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
     <style>
         body {{ margin:0; padding:0; background:#f5f7fa; }}
-        #map {{ height:660px; width:100%; border-radius:12px; background:#e8ecf0; }}
+        #map {{ height:100vh; width:100%; border-radius:12px; background:#e8ecf0; }}
         #weatherCanvas {{
             position:absolute; top:0; left:0;
             width:100%; height:100%;
@@ -1338,7 +1367,7 @@ map_html = f"""
             z-index:500;
             border-radius:12px;
         }}
-        .map-wrap {{ position:relative; width:100%; height:660px; border-radius:12px; overflow:hidden; }}
+        .map-wrap {{ position:relative; width:100%; height:100vh; border-radius:12px; overflow:hidden; }}
         .weather-label {{
             background: rgba(255,255,255,0.88);
             border: 1px solid #b0c8e0;
@@ -2095,129 +2124,65 @@ function squawkBadge(sq) {{
     return '<span style="background:'+color+';color:#fff;font-size:9px;padding:2px 6px;border-radius:4px;margin-left:4px;">SQWK '+label+'</span>';
 }}
 
-function showInfoPanel(f, route) {{
-    route = route || {{}};
-    var altFt  = Math.round((f.altitude||0) * 3.28084);
-    var spdKts = Math.round((f.speed||0) / 1.852);
-    var al = getAirlineInfo(f.callsign);
-    var statusTxt = f.on_ground ? "🛬 지상" : "✈️ 비행중";
-    var altColor = f.altitude > 8000 ? "#1565c0" : (f.altitude > 3000 ? "#2e7d32" : "#e65100");
+function esc(s) {{
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function(c) {{
+        return {{'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}}[c];
+    }});
+}}
 
-    // 출도착 (확인된 데이터만)
-    var depCode = route.depCode || "";
-    var arrCode = route.arrCode || "";
-    var depName = route.depName || "";
-    var arrName = route.arrName || "";
-    var depT    = route.depT   || "";
-    var arrT    = route.arrT   || "";
-    var airline = route.airline || "";
-    var hasRoute = !!(depCode || arrCode) && !!(route.src);
+// 공항공사 운항정보 형식: 편명·항공사 / 출발 ✈ 도착 / 계획·변경시각 표 / 속도·고도 (로고·사진 없음)
+function showInfoPanel(f) {{
+    var g = f.gw;
+    var no = f.flightNo || f.callsign || "미확인";
+    var al = airlineMap[no.substring(0, 2)] || {{name:'', color:'#1565c0'}};
+    var airline = (g && g.airline) || al.name || "";
+    var altFt  = Math.round((f.altitude || 0) * 3.28084);
+    var spdKts = Math.round((f.speed || 0) / 1.852);
 
     var html = "";
+    html += "<div style='background:" + al.color + ";padding:12px 16px;display:flex;align-items:center;justify-content:space-between;'>";
+    html += "<div><div style='font-size:20px;font-weight:900;color:#fff;letter-spacing:1px;'>" + esc(no) + "</div>";
+    if(airline) html += "<div style='font-size:12px;color:rgba(255,255,255,0.9);margin-top:2px;'>" + esc(airline) + "</div>";
+    html += "</div><span style='cursor:pointer;color:rgba(255,255,255,0.85);font-size:20px;line-height:1;' onclick='closeInfoPanel()'>✕</span></div>";
+    html += "<div style='padding:14px 16px;'>";
 
-    // ── 항공기 사진 (Planespotters API - JS에서 직접 호출) ──
-    if(f.icao) {{
-        html += "<div id='sw_photo_wrap_" + f.icao + "' style='width:100%;height:130px;overflow:hidden;background:#1a1a2e;display:flex;align-items:center;justify-content:center;'>";
-        html += "<div style='color:#4a6080;font-size:12px;'>✈ 사진 로딩 중...</div>";
+    if(g) {{
+        var apt = function(name, code) {{
+            return "<div style='text-align:center;flex:1;'><div style='font-size:22px;font-weight:900;color:#1565c0;'>" + esc(name || code || "—") + "</div>" +
+                   "<div style='font-size:11px;color:#78909c;margin-top:2px;'>" + esc(code) + "</div></div>";
+        }};
+        html += "<div style='display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;'>";
+        html += apt(g.depName, g.depCode) + "<div style='font-size:26px;color:" + al.color + ";padding:0 6px;'>✈</div>" + apt(g.arrName, g.arrCode);
         html += "</div>";
+
+        var th = "padding:5px 4px;font-size:11px;color:#78909c;font-weight:600;border-bottom:1px solid #e0e0e0;text-align:center;";
+        var td = "padding:7px 4px;font-size:14px;text-align:center;border-bottom:1px solid #f0f0f0;";
+        var row = function(label, plan, est, rmk) {{
+            var changed = est && est !== plan;
+            return "<tr><td style='" + td + "font-size:12px;color:#546e7a;font-weight:700;'>" + label + "</td>" +
+                   "<td style='" + td + "'>" + (fmtTime(plan) || "—") + "</td>" +
+                   "<td style='" + td + "color:" + (changed ? "#d84315" : "#263238") + ";font-weight:" + (changed ? "700" : "400") + ";'>" + (fmtTime(est) || "—") + "</td>" +
+                   "<td style='" + td + "font-size:12px;color:#1565c0;'>" + esc(rmk || "—") + "</td></tr>";
+        }};
+        html += "<table style='width:100%;border-collapse:collapse;margin-bottom:12px;'>";
+        html += "<tr><th style='" + th + "'></th><th style='" + th + "'>계획시각</th><th style='" + th + "'>변경시각</th><th style='" + th + "'>현황</th></tr>";
+        html += row("출발", g.depPlan, g.depEst, g.depRmk) + row("도착", g.arrPlan, g.arrEst, g.arrRmk);
+        html += "</table>";
+    }} else {{
+        html += "<div style='text-align:center;padding:14px;margin-bottom:12px;background:#f5f5f5;border-radius:8px;color:#78909c;font-size:13px;'>운항정보 없음</div>";
     }}
 
-    // ── 헤더 ──
-    html += "<div style='background:" + al.color + ";padding:10px 14px;display:flex;align-items:center;justify-content:space-between;'>";
-    html += "<div>";
-    html += "<div style='font-size:18px;font-weight:900;color:#fff;letter-spacing:1px;'>" + (f.callsign||"미확인") + "</div>";
-    if(al.name) html += "<div style='font-size:11px;color:rgba(255,255,255,0.85);margin-top:1px;'>" + al.name + "</div>";
-    html += "</div>";
-    html += "<div style='display:flex;align-items:center;gap:6px;'>";
-    if(al.logo) html += "<img src='" + al.logo + "' style='width:32px;height:32px;object-fit:contain;background:#fff;border-radius:4px;padding:2px;' onerror='this.remove()'>";
-    html += "<span style='background:rgba(255,255,255,0.2);color:#fff;font-size:10px;padding:2px 8px;border-radius:10px;'>" + statusTxt + "</span>";
-    html += "<span style='cursor:pointer;color:rgba(255,255,255,0.8);font-size:20px;line-height:1;' onclick='closeInfoPanel()'>✕</span>";
-    html += "</div></div>";
-
-    // ── 본문 ──
-    html += "<div style='padding:12px 14px;'>";
-
-    // 기종/등록 뱃지
-    html += "<div style='display:flex;flex-wrap:wrap;gap:4px;margin-bottom:10px;'>";
-    if(f.desc) html += "<span style='background:#e3f2fd;border:1px solid #90caf9;color:#1565c0;font-size:10px;padding:2px 8px;border-radius:4px;font-weight:600;'>✈ " + f.desc + "</span>";
-    if(f.reg)  html += "<span style='background:#e8eaf6;border:1px solid #9fa8da;color:#283593;font-size:10px;padding:2px 8px;border-radius:4px;'>" + f.reg + "</span>";
-    html += "<span style='background:#f3f3f3;border:1px solid #ddd;color:#555;font-size:10px;padding:2px 8px;border-radius:4px;'>🌏 " + (f.country||"미확인") + "</span>";
-    html += "</div>";
-
-    // 출도착 박스
-    if(hasRoute) {{
-        html += "<div style='background:#f0f7ff;border:1px solid #bbdefb;border-radius:10px;padding:12px;margin-bottom:10px;'>";
-        html += "<div style='display:flex;align-items:center;justify-content:space-between;'>";
-        html += "<div style='text-align:center;flex:1;'>";
-        html += "<div style='font-size:22px;font-weight:900;color:#1565c0;'>" + (depCode||"—") + "</div>";
-        html += "<div style='font-size:11px;color:#5a7fa0;margin-top:2px;'>" + (depName||"") + "</div>";
-        if(depT) html += "<div style='font-size:9px;color:#90a4ae;'>예정 <b>" + depT + "</b></div>";
-        html += "</div>";
-        html += "<div style='font-size:28px;color:#90caf9;font-weight:900;padding:0 8px;'>→</div>";
-        html += "<div style='text-align:center;flex:1;'>";
-        html += "<div style='font-size:22px;font-weight:900;color:#1565c0;'>" + (arrCode||"—") + "</div>";
-        html += "<div style='font-size:11px;color:#5a7fa0;margin-top:2px;'>" + (arrName||"") + "</div>";
-        if(arrT) html += "<div style='font-size:9px;color:#90a4ae;'>예정 <b>" + arrT + "</b></div>";
-        html += "</div></div>";
-        if(airline) html += "<div style='margin-top:6px;border-top:1px solid #bbdefb;padding-top:5px;font-size:9px;color:#90a4ae;'>" + airline + " <span style='color:#26a69a;float:right;'>📡 " + (route.src||"") + "</span></div>";
-        html += "</div>";
-    }}
-
-    // 수치 3칸
-    html += "<div style='display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:10px;'>";
-    html += "<div style='text-align:center;background:#e3f2fd;border-radius:8px;padding:8px 4px;'>";
-    html += "<div style='font-size:15px;font-weight:700;color:" + altColor + ";'>" + Math.round(f.altitude||0) + "m</div>";
-    html += "<div style='font-size:8px;color:#78909c;margin-top:2px;'>고도</div>";
-    html += "<div style='font-size:8px;color:#b0bec5;'>" + altFt + "ft</div>";
-    html += "</div>";
-    html += "<div style='text-align:center;background:#e8f5e9;border-radius:8px;padding:8px 4px;'>";
-    html += "<div style='font-size:15px;font-weight:700;color:#2e7d32;'>" + (f.speed||0) + "<span style='font-size:8px;'>km/h</span></div>";
-    html += "<div style='font-size:8px;color:#78909c;margin-top:2px;'>속도</div>";
-    html += "<div style='font-size:8px;color:#b0bec5;'>" + spdKts + "kts</div>";
-    html += "</div>";
-    html += "<div style='text-align:center;background:#f3e5f5;border-radius:8px;padding:8px 4px;'>";
-    html += "<div style='font-size:15px;font-weight:700;color:#6a1b9a;'>" + Math.round(f.heading||0) + "°</div>";
-    html += "<div style='font-size:8px;color:#78909c;margin-top:2px;'>방향</div>";
-    html += "<div style='font-size:8px;color:#b0bec5;'>&nbsp;</div>";
-    html += "</div></div>";
-
-    // ICAO/좌표
-    html += "<div style='font-size:9px;color:#b0bec5;display:flex;justify-content:space-between;border-top:1px solid #eceff1;padding-top:6px;'>";
-    html += "<span style='color:#90a4ae;'>ICAO <b style='color:#1565c0;'>" + (f.icao||"").toUpperCase() + "</b></span>";
-    html += "<span>📍 " + (f.lat||0).toFixed(3) + ", " + (f.lon||0).toFixed(3) + "</span>";
+    var box = function(label, value) {{
+        return "<div style='text-align:center;background:#f0f7ff;border-radius:8px;padding:8px 4px;'>" +
+               "<div style='font-size:11px;color:#78909c;'>" + label + "</div>" +
+               "<div style='font-size:17px;font-weight:700;color:#1565c0;margin-top:2px;'>" + value + "</div></div>";
+    }};
+    html += "<div style='display:grid;grid-template-columns:1fr 1fr;gap:8px;'>";
+    html += box("비행속도", spdKts.toLocaleString() + " kts") + box("비행고도", altFt.toLocaleString() + " ft");
     html += "</div></div>";
 
     infoPanel.innerHTML = html;
     infoPanel.style.display = "block";
-
-    // Planespotters API로 사진 로드
-    if(f.icao) {{
-        var wrapId = "sw_photo_wrap_" + f.icao;
-        fetch("https://api.planespotters.net/pub/photos/hex/" + f.icao)
-            .then(function(r) {{ return r.json(); }})
-            .then(function(data) {{
-                var wrap = document.getElementById(wrapId);
-                if(!wrap) return;
-                var photos = data.photos || [];
-                if(photos.length > 0) {{
-                    var imgUrl = photos[0].thumbnail_large
-                        ? photos[0].thumbnail_large.src
-                        : (photos[0].thumbnail ? photos[0].thumbnail.src : "");
-                    if(imgUrl) {{
-                        wrap.innerHTML = "<img src='" + imgUrl + "' style='width:100%;height:130px;object-fit:cover;display:block;'>";
-                        wrap.style.background = "#111";
-                    }} else {{
-                        wrap.remove();
-                    }}
-                }} else {{
-                    wrap.remove();
-                }}
-            }})
-            .catch(function() {{
-                var wrap = document.getElementById(wrapId);
-                if(wrap) wrap.remove();
-            }});
-    }}
 }}
 
 // ── selectFlight 확장: 패널 + ADS-B 기반 항적 ──
@@ -2228,44 +2193,56 @@ selectFlight = function(callsign) {{
     var fd = flightsData.find(function(f) {{ return f.callsign === callsign; }});
     if(!fd) return;
 
-    // ── 출도착 정보 계산 (팝업 + 항적 공통 사용) ──
-    var sch = flightSchedule[callsign] || {{}};
-    console.log('[SKYWATCH] callsign:', callsign, 'sch:', JSON.stringify(sch));
-    var depCode, arrCode, depName, arrName, routeSrc;
-
-    if(fd.origLat && fd.destLat) {{
-        // 1순위: ADS-B orig/dest
-        depLat = fd.origLat; depLon = fd.origLon;
-        arrLat = fd.destLat; arrLon = fd.destLon;
-        depCode = fd.orig; arrCode = fd.dest;
-        depName = fd.origName || fd.orig;
-        arrName = fd.destName || fd.dest;
-        routeSrc = 'ADS-B';
-    }} else if(sch.arrAirport || sch.depAirport) {{
-        // 2순위: TAGO 공공API
-        depCode = sch.depCode || sch.depAirport || '';
-        arrCode = sch.arrCode || sch.arrAirport || '';
-        depName = sch.depAirport || '';
-        arrName = sch.arrAirport || '';
-        routeSrc = '공공API';
-    }}
-
-    // 팝업에 출도착 정보 전달 후 표시
-    showInfoPanel(fd, {{
-        depCode: depCode, depName: depName,
-        arrCode: arrCode, arrName: arrName,
-        depT: fmtTime(sch.depPlanTime),
-        arrT: fmtTime(sch.arrPlanTime),
-        airline: sch.airline || '',
-        src: routeSrc || ''
-    }});
+    // 팝업: Python에서 붙인 공항공사 GW 운항정보(fd.gw) 사용
+    showInfoPanel(fd);
 
 }};
 </script>
 </body>
 </html>
 """
-st.components.v1.html(map_html, height=700, scrolling=False)
+st.components.v1.html(map_html, height=700, scrolling=False)  # 실제 높이는 상단 CSS(75vh)
+
+# ── 0 Layer: 전체 항공기 현황 ──
+st.markdown("---")
+st.markdown('<div class="section-title">📡 전체 항공기 현황</div>', unsafe_allow_html=True)
+st.markdown(f"""
+<div class="dash-grid">
+    <div class="dash-card" style="--accent:#4fc3f7;">
+        <div class="dv">{len(flights)}</div>
+        <div class="dl">총 추적</div>
+        <div class="ds">adsb.lol · 60초 갱신</div>
+    </div>
+    <div class="dash-card" style="--accent:#81c784;">
+        <div class="dv">{len(airborne)}</div>
+        <div class="dl">공중 비행</div>
+        <div class="ds">현재 비행 중</div>
+    </div>
+    <div class="dash-card" style="--accent:#ffb74d;">
+        <div class="dv">{len(on_ground)}</div>
+        <div class="dl">지상 대기</div>
+        <div class="ds">공항 계류 중</div>
+    </div>
+    <div class="dash-card" style="--accent:#ce93d8;">
+        <div class="dv">{len(identified)}</div>
+        <div class="dl">편명 식별</div>
+        <div class="ds">ADS-B 수신</div>
+    </div>
+    <div class="dash-card" style="--accent:#80cbc4;">
+        <div class="dv">{avg_alt:,.0f}m</div>
+        <div class="dl">평균 고도</div>
+        <div class="ds">{avg_alt*3.28084:,.0f} ft</div>
+    </div>
+    <div class="dash-card" style="--accent:#f48fb1;">
+        <div class="dv">{avg_spd:.0f}</div>
+        <div class="dl">평균 속도</div>
+        <div class="ds">km/h</div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
+
+with st.expander("🤖 AI 기상·운항 종합 분석 — 준비 중", expanded=False):
+    st.markdown('<div style="font-size:0.85rem;color:#7ab3d4;">Claude AI 분석 기능은 준비 중입니다.</div>', unsafe_allow_html=True)
 
 # ── 지도 클릭 → 편명 자동 입력 처리 ──
 url_flight = st.query_params.get("flight", "")

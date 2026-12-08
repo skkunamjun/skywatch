@@ -407,14 +407,15 @@ def dist_km(lat1, lon1, lat2, lon2):
     return R * 2 * math.asin(math.sqrt(a))
 
 # ── API 함수 ──
+@st.cache_data(ttl=60, show_spinner=False)  # adsb.lol: IP당 하루 500회 제한 → 60초 캐시로 분당 1회만 호출
 def get_flights():
-    """airplanes.live + OpenSky Network 두 API 병합, ICAO hex로 중복 제거"""
+    """adsb.lol 단일 소스, 김포·제주 중간 지점 기준 반경 250NM (API 최대값)"""
     seen = {}   # icao24 → 데이터 (중복 제거용)
 
     # ── 1. adsb.lol (airplanes.live와 스키마 동일, 클라우드 IP 차단 없음) ──
     try:
         r = requests.get(
-            "https://api.adsb.lol/v2/point/34.5/127.5/600",
+            "https://api.adsb.lol/v2/point/35.53/126.64/250",
             headers={"User-Agent": "SkyWatch/3.0 (Korea Air Traffic Monitor)"},
             timeout=15
         )
@@ -447,54 +448,6 @@ def get_flights():
                 ]
     except Exception as e:
         print("adsb.lol 오류:", e)
-
-    # ── 2. OpenSky Network (한반도 bbox) ──
-    try:
-        r2 = requests.get(
-            "https://opensky-network.org/api/states/all"
-            "?lamin=24&lomin=115&lamax=45&lomax=145",
-            headers={"User-Agent": "SkyWatch/3.0 (Korea Air Traffic Monitor)"},
-            timeout=15
-        )
-        print(f"[OpenSky] status={r2.status_code} deny={r2.headers.get('x-deny-reason','')}")
-        if r2.status_code == 200:
-            for s in (r2.json().get("states") or []):
-                if not s or len(s) < 11:
-                    continue
-                icao = (s[0] or "").lower()
-                lon  = s[5]
-                lat  = s[6]
-                if lat is None or lon is None:
-                    continue
-                # adsb.lol에 이미 있으면 스킵 (더 정확한 데이터 우선)
-                if icao in seen:
-                    continue
-                # 지도 관심 영역 밖이면 스킵 (너무 먼 데이터 제외)
-                if not (24 <= float(lat) <= 45 and 115 <= float(lon) <= 145):
-                    continue
-                alt_m     = s[7] or 0          # baro_altitude (이미 m 단위)
-                on_ground = bool(s[8])
-                speed_ms  = s[9] or 0          # m/s → m/s (그대로)
-                heading   = s[10] or 0
-                callsign  = (s[1] or "").strip()
-                country   = country_ko(s[2] or "")
-                seen[icao] = [
-                    icao,
-                    callsign,
-                    country,
-                    None, None,
-                    float(lon), float(lat),
-                    float(alt_m),
-                    on_ground,
-                    float(speed_ms),
-                    float(heading),
-                    "",        # desc 없음
-                    s[2] or "",
-                    "",        # orig (OpenSky 미제공)
-                    "",        # dest (OpenSky 미제공)
-                ]
-    except Exception as e:
-        print("OpenSky 오류:", e)
 
     return list(seen.values())
 
@@ -1029,6 +982,16 @@ with st.spinner(""):
 # fragment 안에서 접근할 수 있도록 session_state에 캐시
 st.session_state["_flights_cache"] = flights
 
+# ── 60초 자동 새로고침: 전체 실행 직후엔 건너뛰고, 60초 경과 시에만 앱 전체 재실행 ──
+st.session_state["_last_full_run"] = time.time()
+
+@st.fragment(run_every=60)
+def auto_refresh():
+    if time.time() - st.session_state["_last_full_run"] >= 55:
+        st.rerun(scope="app")
+
+auto_refresh()
+
 # ── 세션 초기화 ──
 if "callsign_input" not in st.session_state:
     st.session_state.callsign_input = ""
@@ -1063,7 +1026,7 @@ st.markdown(f"""
     </div>
     <div style="background:rgba(79,195,247,0.1);border:1px solid #1e4976;border-radius:8px;padding:6px 14px;text-align:center;">
         <div style="font-size:0.65rem;color:#7ab3d4;letter-spacing:1px;">DATA SOURCE</div>
-        <div style="font-size:0.72rem;color:#4fc3f7;">airplanes.live · OpenSky · 기상청 · 국토부</div>
+        <div style="font-size:0.72rem;color:#4fc3f7;">adsb.lol · 기상청 · 국토부</div>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -1110,7 +1073,7 @@ st.markdown(f"""
     <div class="dash-card" style="--accent:#4fc3f7;">
         <div class="dv">{len(flights)}</div>
         <div class="dl">총 추적</div>
-        <div class="ds">airplanes.live + OpenSky</div>
+        <div class="ds">adsb.lol · 60초 갱신</div>
     </div>
     <div class="dash-card" style="--accent:#81c784;">
         <div class="dv">{len(airborne)}</div>
@@ -1193,7 +1156,7 @@ def ai_analysis_panel():
             </div>
             """, unsafe_allow_html=True)
 
-ai_analysis_panel()
+# ai_analysis_panel()  # 데모: ANTHROPIC_API_KEY 없음 → 화면에서 숨김
 
 st.markdown('<div class="section-title">🗺️ 실시간 항공 레이더 &nbsp;<span style="font-size:0.72rem;color:#5a8aaa;font-weight:400;">Korea Air Traffic Monitor</span></div>', unsafe_allow_html=True)
 
@@ -1357,7 +1320,7 @@ if _tago_cache:
 flight_schedule = get_all_flight_schedule(tuple(airborne_callsigns))
 flight_schedule_json = json.dumps(flight_schedule, ensure_ascii=False)
 
-vworld_key = VWORLD_API_KEY or ""
+vworld_key = ""  # 데모: V-world 비활성 → OSM 기본 지도 (원래: VWORLD_API_KEY or "")
 radar_img_url = get_radar_image_url()
 map_html = f"""
 <!DOCTYPE html>
@@ -1465,6 +1428,18 @@ map_html = f"""
 
 <script>
 var map = L.map('map', {{zoomControl:true}}).setView([36.5, 127.5], 7);
+
+// 60초 새로고침 후에도 보던 위치·줌 유지
+try {{
+    var savedView = JSON.parse(sessionStorage.getItem('sw_map_view') || 'null');
+    if(savedView) map.setView([savedView.lat, savedView.lng], savedView.zoom);
+}} catch(e) {{}}
+map.on('moveend', function() {{
+    try {{
+        var c = map.getCenter();
+        sessionStorage.setItem('sw_map_view', JSON.stringify({{lat:c.lat, lng:c.lng, zoom:map.getZoom()}}));
+    }} catch(e) {{}}
+}});
 
 // ── 타일: V-World 배경지도 (국토교통부) ──
 var vworldKey = "{vworld_key}";
@@ -1599,7 +1574,7 @@ function fetchFlightsFromBrowser() {{
 }}
 
 // 지도 로드 후 JS fetch 실행
-setTimeout(fetchFlightsFromBrowser, 2000);
+// setTimeout(fetchFlightsFromBrowser, 2000);  // 데모: adsb.lol CORS 미허용 → 서버(Python)에서 60초 캐시로 수신
 
 // ── 비행 경로선 그리기 ──
 function drawRoute(route) {{
@@ -1899,7 +1874,9 @@ function updateFlights(data) {{
             // popup 업데이트 없음 (미니 패널 방식 사용)
         }} else {{
             var marker = L.marker([f.lat, f.lon], {{icon: getPlaneIcon(f.heading, color, isSelected, f.on_ground)}})
-                .bindTooltip('<b style="color:#4fc3f7">' + f.callsign + '</b>', {{direction:'top', className:''}});
+                .bindTooltip('<b style="color:#4fc3f7">' + f.callsign + '</b><br>' +
+                    '고도 ' + Math.round(f.altitude).toLocaleString() + 'm · 속도 ' + Math.round(f.speed) + 'km/h · 방향 ' + Math.round(f.heading) + '°',
+                    {{direction:'top', className:''}});
             // 클릭 이벤트: 편명 자동 검색
             marker.on('click', function() {{
                 selectFlight(key);
@@ -2783,14 +2760,14 @@ def fids_panel():
                     </div>
                     ''', unsafe_allow_html=True)
 
-fids_panel()
+# fids_panel()  # 데모: odcloud FIDS API 폐기(404 미등록 서비스) → 화면에서 숨김
 
 
 # ── 푸터 ──
 st.markdown("---")
 st.markdown(f"""
 <div style="display:flex;justify-content:space-between;align-items:center;font-size:0.72rem;color:#4a6080;padding:4px 0;">
-    <div>✈️ 항공: <a href="https://airplanes.live" style="color:#4a6080;">airplanes.live</a> &nbsp;|&nbsp; 🌤️ 기상청 초단기예보 &nbsp;|&nbsp; 🛫 국토교통부 공공데이터 &nbsp;|&nbsp; 🏢 인천·한국공항공사</div>
+    <div>✈️ 항공: <a href="https://adsb.lol" style="color:#4a6080;">adsb.lol</a> &nbsp;|&nbsp; 🌤️ 기상청 초단기예보 &nbsp;|&nbsp; 🛫 국토교통부 공공데이터 &nbsp;|&nbsp; 🏢 인천·한국공항공사</div>
     <div>🕐 {datetime.now(KST).strftime("%H:%M:%S")} KST &nbsp;|&nbsp; SkyWatch v3.0</div>
 </div>
 """, unsafe_allow_html=True)

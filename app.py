@@ -976,7 +976,11 @@ def analyze_flight_weather_ai(flight_info: dict, weather_info: dict, delay_info:
         result = resp.json()
         if "content" in result and result["content"]:
             return result["content"][0]["text"]
-        return "⚠️ AI 분석 결과를 가져오지 못했습니다."
+        err_msg = (result.get("error") or {}).get("message", "")
+        print(f"[AI] status={resp.status_code} error={err_msg}")
+        if "credit balance" in err_msg:
+            return "⚠️ AI 분석 불가: Anthropic API 크레딧이 부족합니다. (console.anthropic.com → Plans & Billing에서 충전 필요)"
+        return f"⚠️ AI 분석 결과를 가져오지 못했습니다. ({resp.status_code} {err_msg})"
     except Exception as e:
         return f"⚠️ AI 분석 오류: {str(e)}"
 
@@ -1149,7 +1153,7 @@ def ai_analysis_panel():
     if run_ai:
         searched = st.session_state.get("searched_callsign", "")
         if not searched:
-            st.warning("먼저 상단에서 편명을 검색해주세요.")
+            st.warning("먼저 아래 편명 검색창에서 검색하거나 지도에서 항공기를 클릭해주세요.")
         else:
             with st.spinner("🤖 Claude AI가 분석 중입니다..."):
                 f_info = {
@@ -1184,7 +1188,6 @@ def ai_analysis_panel():
             </div>
             """, unsafe_allow_html=True)
 
-# ai_analysis_panel()  # 데모: ANTHROPIC_API_KEY 없음 → 화면에서 숨김
 
 show_weather = False   # 기상 라벨 지도에서 제거
 show_alert_toggle = False
@@ -2241,8 +2244,7 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-with st.expander("🤖 AI 기상·운항 종합 분석 — 준비 중", expanded=False):
-    st.markdown('<div style="font-size:0.85rem;color:#7ab3d4;">Claude AI 분석 기능은 준비 중입니다.</div>', unsafe_allow_html=True)
+ai_analysis_panel()  # 지도 아래 배치
 
 # ── 지도 클릭 → 편명 자동 입력 처리 ──
 url_flight = st.query_params.get("flight", "")

@@ -8,6 +8,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from flight_id import candidate_callsigns, normalize_flight_id
+import ml_eta
 
 KST = ZoneInfo("Asia/Seoul")
 
@@ -1247,6 +1248,7 @@ for f in flights:
             # 한국공항공사 GW 운항정보 (김포·제주 출도착편만, 없으면 None)
             "flightNo": flight_no,
             "gw": gw_schedule.get(flight_no),
+            "ml": ml_eta.predict(gw_schedule.get(flight_no), gw_schedule, datetime.now(KST).replace(tzinfo=None)),
         })
     except:
         pass
@@ -2171,6 +2173,17 @@ function showInfoPanel(f) {{
         html += "<tr><th style='" + th + "'></th><th style='" + th + "'>계획시각</th><th style='" + th + "'>변경시각</th><th style='" + th + "'>현황</th></tr>";
         html += row("출발", g.depPlan, g.depEst, g.depRmk) + row("도착", g.arrPlan, g.arrEst, g.arrRmk);
         html += "</table>";
+        var m = f.ml;
+        if(m) {{
+            var sign = m.delay < 0 ? "−" : "+";
+            html += "<div style='background:#fff4e5;border-radius:8px;padding:10px;margin-bottom:12px;'>";
+            html += "<div style='font-size:17px;font-weight:700;color:#e65100;'>ML 예측 도착 " + fmtTime(m.eta) +
+                    " <span style='font-size:13px;'>(예정 " + sign + Math.abs(m.delay) + "분)</span></div>";
+            html += "<div style='font-size:11px;color:#78909c;margin-top:4px;'>연구용 시험 예측 · 기준 " + esc(m.basis) + "(도착 70분 전) · 같은 항공사 앞 편 지연 " +
+                    m.prev + "분 · 평균 오차 약 " + m.mae + "분" + (m.known_airline ? "" : " · 학습에 없는 항공사") + "</div>";
+            html += "<div style='font-size:11px;color:#78909c;margin-top:2px;'>공식 안내(공항·항공사)를 우선해 주세요</div>";
+            html += "</div>";
+        }}
     }} else {{
         html += "<div style='text-align:center;padding:14px;margin-bottom:12px;background:#f5f5f5;border-radius:8px;color:#78909c;font-size:13px;'>운항정보 없음</div>";
     }}

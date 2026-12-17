@@ -4,6 +4,7 @@ import time
 import json
 import os
 import math
+import html
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -1447,8 +1448,10 @@ map_html = f"""
         <label><input type="checkbox" id="showRadar" checked> 🛰️ 레이더</label>
         <label><input type="checkbox" id="showRain" checked> 🌧️ 강수</label>
         <label><input type="checkbox" id="showWind" checked> 💨 바람</label>
-        <label><input type="checkbox" id="showPlanes" checked> ✈️ 항공기</label>
+        <label><input type="checkbox" id="showPlanes" checked> ✈️ 항공기 · adsb.lol</label>
         <label><input type="checkbox" id="showAirports" checked> 🗼 공항</label>
+        <label><input type="checkbox" id="showGw" checked> 🗂️ 운항정보 · 한국공항공사</label>
+        <label><input type="checkbox" id="showMl" checked> 🤖 ML 예측 · 연구용 모델</label>
     </div>
     <div class="legend-box">
         <b style="color:#1565c0;letter-spacing:0.5px;">고도</b><br>
@@ -1707,6 +1710,15 @@ document.getElementById('showWind').addEventListener('change', function() {{
     }}
 }});
 
+// ── 운항정보 / ML 예측 체크박스: 열려 있는 팝업을 바로 다시 그림 ──
+['showGw', 'showMl'].forEach(function(id) {{
+    document.getElementById(id).addEventListener('change', function() {{
+        if(infoPanel.style.display !== 'block' || !selectedCallsign) return;
+        var fd = flightsData.find(function(f) {{ return f.callsign === selectedCallsign; }});
+        if(fd) showInfoPanel(fd);
+    }});
+}});
+
 // ── 항공기 ──
 function getColor(alt, on_ground) {{
     if(on_ground) return '#9e9e9e';
@@ -1933,6 +1945,27 @@ function tickMovement() {{
 updateFlights(flightsData);
 setInterval(tickMovement, 1000);
 
+// 깜박임 방지: 지도는 그대로 두고, 부모 페이지 숨은 칸(#sw-live)의 최신 데이터로 항공기·날씨·레이더만 갱신
+var _lastLiveText = '';
+setInterval(function() {{
+    try {{
+        var el = window.parent.document.getElementById('sw-live');
+        if(!el || !el.textContent || el.textContent === _lastLiveText) return;
+        _lastLiveText = el.textContent;
+        var live = JSON.parse(_lastLiveText);
+        flightsData = live.flights;
+        updateFlights(flightsData);
+        weatherData = live.weather;
+        rainZones = calcRainZones(weatherData);
+        calcAvgWind(weatherData);
+        initDrops();
+        if(live.radar && live.radar !== radarImgUrl) {{
+            radarImgUrl = live.radar;
+            addRadarOverlay(radarImgUrl);
+        }}
+    }} catch(e) {{}}
+}}, 3000);
+
 // 날씨 라벨 제거됨 (하단 패널에서 표시)
 
 // ── 기상 애니메이션 Canvas ──
@@ -1947,17 +1980,22 @@ function latLonToXY(lat, lon) {{
     return {{x: point.x, y: point.y}};
 }}
 
-var rainZones = weatherData.filter(function(w) {{
+// 처음 로드 + 60초 데이터 갱신 때 다시 계산하도록 함수로 묶음
+function calcRainZones(data) {{
+var zones = data.filter(function(w) {{
     return w.rain > 0 || w.wind_speed > 5;
 }}).map(function(w) {{
     return {{lat:w.lat, lon:w.lon, intensity:Math.min(w.rain/5,1)+0.2, wind_speed:w.wind_speed, wind_dir:w.wind_dir}};
 }});
-if(rainZones.length === 0) {{
-    rainZones = [
+if(zones.length === 0) {{
+    zones = [
         {{lat:33.5,lon:126.5,intensity:0.3,wind_speed:3,wind_dir:315}},
         {{lat:34.8,lon:128.5,intensity:0.25,wind_speed:2.5,wind_dir:300}},
     ];
 }}
+return zones;
+}}
+var rainZones = calcRainZones(weatherData);
 
 var drops = [];
 function initDrops() {{
@@ -1997,16 +2035,19 @@ function initWind() {{
 
 var t = 0;
 var avgWindDir = 315, avgWindSpd = 3;
-if(weatherData.length > 0) {{
+function calcAvgWind(data) {{
+if(data.length > 0) {{
     var totalU=0, totalV=0;
-    weatherData.forEach(function(w) {{
+    data.forEach(function(w) {{
         var rad = w.wind_dir * Math.PI/180;
         totalU += Math.sin(rad)*w.wind_speed;
         totalV += Math.cos(rad)*w.wind_speed;
     }});
-    avgWindDir = Math.atan2(totalU/weatherData.length, totalV/weatherData.length)*180/Math.PI;
-    avgWindSpd = Math.sqrt(totalU*totalU+totalV*totalV)/weatherData.length;
+    avgWindDir = Math.atan2(totalU/data.length, totalV/data.length)*180/Math.PI;
+    avgWindSpd = Math.sqrt(totalU*totalU+totalV*totalV)/data.length;
 }}
+}}
+calcAvgWind(weatherData);
 
 function windU(x,y,t) {{
     return (Math.sin(avgWindDir*Math.PI/180) + Math.sin(y*0.008+t*0.01)*0.3) * avgWindSpd * 0.15;
@@ -2128,7 +2169,8 @@ function esc(s) {{
 
 // 공항공사 운항정보 형식: 편명·항공사 / 출발 ✈ 도착 / 계획·변경시각 표 / 속도·고도 (로고·사진 없음)
 function showInfoPanel(f) {{
-    var g = f.gw;
+    var showGw = document.getElementById('showGw').checked;
+    var g = showGw ? f.gw : null;
     var no = f.flightNo || f.callsign || "미확인";
     var al = airlineMap[no.substring(0, 2)] || {{name:'', color:'#1565c0'}};
     var airline = (g && g.airline) || al.name || "";
@@ -2164,7 +2206,7 @@ function showInfoPanel(f) {{
         html += "<tr><th style='" + th + "'></th><th style='" + th + "'>계획시각</th><th style='" + th + "'>변경시각</th><th style='" + th + "'>현황</th></tr>";
         html += row("출발", g.depPlan, g.depEst, g.depRmk) + row("도착", g.arrPlan, g.arrEst, g.arrRmk);
         html += "</table>";
-        var m = f.ml;
+        var m = document.getElementById('showMl').checked ? f.ml : null;
         if(m) {{
             var sign = m.delay < 0 ? "−" : "+";
             html += "<div style='background:#fff4e5;border-radius:8px;padding:10px;margin-bottom:12px;'>";
@@ -2175,7 +2217,7 @@ function showInfoPanel(f) {{
             html += "<div style='font-size:11px;color:#78909c;margin-top:2px;'>공식 안내(공항·항공사)를 우선해 주세요</div>";
             html += "</div>";
         }}
-    }} else {{
+    }} else if(showGw) {{
         html += "<div style='text-align:center;padding:14px;margin-bottom:12px;background:#f5f5f5;border-radius:8px;color:#78909c;font-size:13px;'>운항정보 없음</div>";
     }}
 
@@ -2202,7 +2244,15 @@ selectFlight = function(callsign) {{
 </body>
 </html>
 """
-st.components.v1.html(map_html, height=700, scrolling=False)  # 실제 높이는 상단 CSS(75vh)
+# 깜박임 방지: 지도 iframe은 경로선·날씨 표시가 바뀔 때만 새로 만듦
+_map_key = (route_json, show_weather)
+if st.session_state.get("_map_key") != _map_key:
+    st.session_state["_map_key"] = _map_key
+    st.session_state["_map_html"] = map_html
+st.components.v1.html(st.session_state["_map_html"], height=700, scrolling=False)  # 실제 높이는 상단 CSS(75vh)
+# 60초마다 바뀌는 항공기·날씨·레이더는 숨은 칸으로 전달 → 지도 JS가 읽어 그 부분만 갱신
+_live_json = json.dumps({"flights": flights_js, "weather": weather_js, "radar": radar_img_url}, ensure_ascii=False)
+st.html(f'<div id="sw-live" style="display:none">{html.escape(_live_json)}</div>')
 
 # ── 0 Layer: 전체 항공기 현황 ──
 st.markdown("---")

@@ -1760,12 +1760,6 @@ function getAirlineInfo(callsign) {{
     return airlineMap[code] || {{name:'', color:'#1565c0', logo:''}};
 }}
 
-function getAircraftPhoto(icao) {{
-    // airplanes.live 항공기 사진 API
-    if(!icao) return '';
-    return 'https://api.airplanes.live/v2/aircraft-image/' + icao;
-}}
-
 function makePopup(f) {{
     var altFt = Math.round(f.altitude * 3.28084);
     var statusColor = f.on_ground ? "#757575" : "#2e7d32";
@@ -1781,12 +1775,6 @@ function makePopup(f) {{
         logoHtml = "<img src=" + al.logo + " style=width:32px;height:32px;object-fit:contain;border-radius:4px;background:#fff;padding:2px; onerror=this.remove()>";
     }}
 
-    var photoHtml = "";
-    if(f.icao) {{
-        var photoUrl = "https://api.airplanes.live/v2/aircraft-image/" + f.icao;
-        photoHtml = "<div style=background:#111;><img src=" + photoUrl + " style=width:100%;height:100px;object-fit:cover; onerror=this.parentNode.remove()></div>";
-    }}
-
     var html = "";
     html += "<div style=font-family:Arial,sans-serif;min-width:240px;max-width:280px;border-radius:12px;overflow:hidden;box-shadow:0 4px 20px rgba(0,0,0,0.2);>";
     html += "<div style=background:" + al.color + ";padding:10px 14px;display:flex;align-items:center;justify-content:space-between;>";
@@ -1796,7 +1784,6 @@ function makePopup(f) {{
     html += "</div>";
     html += logoHtml;
     html += "</div>";
-    html += photoHtml;
     html += "<div style=padding:10px 14px;background:#fff;>";
     html += "<div style=display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;>";
     html += "<div style=text-align:center;><div style=font-size:18px;font-weight:700;color:#333;>" + depLabel + "</div><div style=font-size:10px;color:#888;>출발</div></div>";
@@ -1868,11 +1855,15 @@ function selectFlight(callsign) {{
         sessionStorage.setItem('sw_click_ts', Date.now().toString());
     }} catch(e) {{}}
     // parent query param도 병행 (폴백)
+    // → 60초 자동 갱신 때 검색이 자동 실행돼서 중단. 대신 상위 페이지의 편명 입력창에 직접 채움 (검색은 사용자가 버튼으로)
     try {{
-        if(window.parent && window.parent !== window) {{
-            var url = new URL(window.parent.location.href);
-            url.searchParams.set('flight', callsign);
-            window.parent.history.replaceState(null, '', url.toString());
+        var fd0 = flightsData.find(function(f) {{ return f.callsign === callsign; }});
+        var fillNo = (fd0 && fd0.flightNo) || callsign;
+        var inp = window.parent.document.querySelector('input[aria-label="편명 입력"]');
+        if(inp) {{
+            var setter = Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype, 'value').set;
+            setter.call(inp, fillNo);
+            inp.dispatchEvent(new window.parent.Event('input', {{bubbles: true}}));
         }}
     }} catch(e) {{}}
     var notice = document.getElementById('clickNotice');
@@ -2188,14 +2179,8 @@ function showInfoPanel(f) {{
         html += "<div style='text-align:center;padding:14px;margin-bottom:12px;background:#f5f5f5;border-radius:8px;color:#78909c;font-size:13px;'>운항정보 없음</div>";
     }}
 
-    var box = function(label, value) {{
-        return "<div style='text-align:center;background:#f0f7ff;border-radius:8px;padding:8px 4px;'>" +
-               "<div style='font-size:11px;color:#78909c;'>" + label + "</div>" +
-               "<div style='font-size:17px;font-weight:700;color:#1565c0;margin-top:2px;'>" + value + "</div></div>";
-    }};
-    html += "<div style='display:grid;grid-template-columns:1fr 1fr;gap:8px;'>";
-    html += box("비행속도", spdKts.toLocaleString() + " kts") + box("비행고도", altFt.toLocaleString() + " ft");
-    html += "</div></div>";
+    html += "<div style='font-size:13px;color:#546e7a;text-align:center;padding-top:2px;'>비행속도 <b style='color:#1565c0;'>" + spdKts.toLocaleString() + " kts</b> &nbsp;·&nbsp; 비행고도 <b style='color:#1565c0;'>" + altFt.toLocaleString() + " ft</b></div>";
+    html += "</div>";
 
     infoPanel.innerHTML = html;
     infoPanel.style.display = "block";
@@ -2282,16 +2267,18 @@ def bottom_panel():
 
     with col_l:
         st.markdown('<div class="section-title">🔍 편명 검색</div>', unsafe_allow_html=True)
-        st.markdown('<div class="click-hint">💡 지도에서 항공기를 클릭하면 자동 검색돼요</div>', unsafe_allow_html=True)
+        st.markdown('<div class="click-hint">💡 지도에서 항공기를 클릭하면 편명이 입력돼요 · 🔍 검색을 눌러주세요</div>', unsafe_allow_html=True)
 
-        callsign_input = st.text_input(
-            "편명 입력",
-            placeholder="✈️ 편명 입력 (예: KAL017, AAR101)",
-            value=st.session_state.callsign_input,
-            key="callsign_text",
-            label_visibility="collapsed"
-        )
-        search_btn = st.button("🔍 검색", use_container_width=True)
+        # form: 검색 버튼(또는 엔터)을 눌러야만 실행 — 지도 클릭으로 입력창 포커스가 빠져도 자동 검색 안 됨
+        with st.form("search_form", border=False):
+            callsign_input = st.text_input(
+                "편명 입력",
+                placeholder="✈️ 편명 입력 (예: KAL017, AAR101)",
+                value=st.session_state.callsign_input,
+                key="callsign_text",
+                label_visibility="collapsed"
+            )
+            search_btn = st.form_submit_button("🔍 검색", use_container_width=True)
 
         # 버튼 클릭 OR 지도 클릭 자동검색 OR 엔터
         auto_triggered = (_auto is not None)

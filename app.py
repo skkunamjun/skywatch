@@ -1378,6 +1378,8 @@ map_html = f"""
         /* 분할 화면: 왼쪽 지도(flex:1) + 오른쪽 운항 정보 패널(#infoPanel, 350px) */
         .map-wrap {{ position:relative; flex:1; min-width:0; height:100vh; border-radius:12px; overflow:hidden; }}
         #infoPanel {{ flex:0 0 350px; height:100vh; background:#fff; border-radius:12px; font-family:Arial,sans-serif; color:#263238; overflow-y:auto; }}
+        #infoPanel tr.sw-row {{ cursor:pointer; }}
+        #infoPanel tr.sw-row:hover {{ background:#f0f7ff; }}
         .weather-label {{
             background: rgba(255,255,255,0.88);
             border: 1px solid #b0c8e0;
@@ -2156,8 +2158,7 @@ function showFlightList() {{
                 (showMl ? "<th style='" + th + "color:#e65100;'>ML 예측</th>" : "") + "</tr>";
         list.forEach(function(f) {{
             var g = f.gw;
-            html += "<tr style='cursor:pointer;' title='" + esc(f.callsign) + "' onclick='window._selectFlight(this)'" +
-                    " onmouseover=\"this.style.background='#f0f7ff'\" onmouseout=\"this.style.background=''\">";
+            html += "<tr class='sw-row' title='" + esc(f.callsign) + "' onclick='window._selectFlight(this)'>";
             html += "<td style='" + td + "font-weight:700;color:#1565c0;'>" + esc(f.flightNo || f.callsign) + "</td>";
             html += "<td style='" + td + "font-size:12px;color:#546e7a;'>" + (g.depCode === 'GMP' ? "김포→제주" : "제주→김포") + "</td>";
             html += "<td style='" + td + "'>" + (fmtTime(g.arrEst || g.arrPlan) || "—") + "</td>";

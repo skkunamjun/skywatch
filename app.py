@@ -1086,21 +1086,31 @@ on_ground   = [f for f in flights if len(f) > 8 and f[8]]
 identified  = [f for f in flights if f[1] and f[1].strip()]
 intl        = [f for f in flights if f[1] and (f[1][:2] not in ["KE","OZ","7C","BX","TW","RS","ZE","YP","4V","KJ","LJ","RF","석"])]
 
-# 평균 고도·속도 계산
-if airborne:
-    avg_alt = sum((f[7] or 0) for f in airborne) / len(airborne)
-    avg_spd = sum(((f[9] or 0)*3.6) for f in airborne) / len(airborne)
-else:
-    avg_alt = avg_spd = 0
+# 평균 고도·속도 계산 → 현황 카드 삭제로 제거
 
 now_str = datetime.now(KST).strftime('%Y.%m.%d %H:%M')
+
+# 수신 데이터 출처 ON(녹색)/OFF(짙은 회색): 이번 실행에서 실제로 받았는지 기준. OpenSky는 미사용이라 항상 OFF
+def _src_badge(name, on):
+    bg, fg = ("#2e7d32", "#ffffff") if on else ("#37474f", "#90a4ae")
+    return (f'<span style="background:{bg};color:{fg};font-size:0.75rem;font-weight:600;'
+            f'padding:3px 10px;border-radius:12px;">● {name} {"ON" if on else "OFF"}</span>')
+
+src_badges = "".join([
+    _src_badge("ADS-B · adsb.lol", bool(flights)),
+    _src_badge("한국공항공사", bool(get_gw_schedule())),  # 캐시(5분)라 아래 지도용 호출과 중복 요청 없음
+    _src_badge("기상청", any(w["temp"] is not None for w in weather_data)),
+    _src_badge("Claude AI", bool(ANTHROPIC_API_KEY)),
+    _src_badge("OpenSky", False),
+])
 
 st.markdown(f"""
 <div class="sky-header">
     <div style="font-size:2.2rem;filter:drop-shadow(0 0 8px #4fc3f7);">✈️</div>
     <div style="flex:1;">
         <h1>SKYWATCH</h1>
-        <span>총 <b>{len(flights)}</b>대 &nbsp;·&nbsp; 공중 {len(airborne)} / 지상 {len(on_ground)} &nbsp;·&nbsp; 출처 adsb.lol / 한국공항공사 &nbsp;·&nbsp; {now_str} KST</span>
+        <span>총 <b>{len(flights)}</b>대 &nbsp;·&nbsp; 공중 {len(airborne)} / 지상 {len(on_ground)} &nbsp;·&nbsp; 편명 식별 {len(identified)} &nbsp;·&nbsp; {now_str} KST</span>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">{src_badges}</div>
     </div>
 </div>
 """, unsafe_allow_html=True)
@@ -1377,7 +1387,11 @@ map_html = f"""
         }}
         /* 분할 화면: 왼쪽 지도(flex:1) + 오른쪽 운항 정보 패널(#infoPanel, 350px) */
         .map-wrap {{ position:relative; flex:1; min-width:0; height:100vh; border-radius:12px; overflow:hidden; }}
-        #infoPanel {{ flex:0 0 350px; height:100vh; background:#fff; border-radius:12px; font-family:Arial,sans-serif; color:#263238; overflow-y:auto; }}
+        #infoPanel {{ flex:0 0 350px; height:100vh; background:#fff; border-radius:12px; font-family:Arial,sans-serif; color:#263238; overflow:hidden; display:flex; flex-direction:column; }}
+        /* 위: 김포↔제주 목록(최대 10편, 5줄 높이 + 스크롤) / 아래: 선택한 비행기 상세·ML */
+        #flightList {{ flex:none; border-bottom:2px solid #e3eaf2; }}
+        #flightList .list-scroll {{ max-height:190px; overflow-y:auto; }}
+        #flightDetail {{ flex:1; min-height:0; overflow-y:auto; }}
         #infoPanel tr.sw-row {{ cursor:pointer; }}
         #infoPanel tr.sw-row:hover {{ background:#f0f7ff; }}
         .weather-label {{
@@ -1468,10 +1482,10 @@ map_html = f"""
     </div>
     <div id="clickNotice">✈️ 편명 검색창에 자동 입력됩니다!</div>
 </div>
-<div id="infoPanel"></div>
+<div id="infoPanel"><div id="flightList"></div><div id="flightDetail"></div></div>
 
 <script>
-var map = L.map('map', {{zoomControl:true}}).setView([36.5, 127.5], 7);
+var map = L.map('map', {{zoomControl:true, scrollWheelZoom:false}}).setView([36.5, 127.5], 7);  // 휠 확대·축소 끔 → +/− 버튼만
 // 처음 화면: 한반도 남쪽, 김포~제주 노선 위주
 map.fitBounds([[33.1, 125.0], [37.9, 129.6]]);
 
@@ -2127,16 +2141,19 @@ drawWeather();
 
 // ── 지도 내 미니 정보 패널 (클릭 시 즉시 표시) ──
 // → 분할 화면: 지도 오른쪽 고정 패널(HTML·CSS에 미리 배치 → 지도 크기 계산이 처음부터 맞음). 선택 없으면 김포↔제주 비행 중 목록
-var infoPanel = document.getElementById('infoPanel');
+// → 패널을 위(목록 #flightList) / 아래(상세 #flightDetail)로 나눔
+var listEl = document.getElementById('flightList');
+var detailEl = document.getElementById('flightDetail');
 
 function closeInfoPanel() {{
     var p = planes[selectedCallsign];
     if(p) p.marker.setIcon(getPlaneIcon(p.heading, getColor(p.altitude, p.on_ground), false, p.on_ground));
     selectedCallsign = '';
-    showFlightList();
+    refreshSidePanel();
 }}
 
 // 선택 없을 때: 지금 떠 있는 김포↔제주 편 목록 (예정 도착순), 줄 클릭 → 그 비행기 선택
+// → 항상 위쪽에 표시, 최대 10편, 선택된 편은 강조
 function showFlightList() {{
     var showMl = document.getElementById('showMl').checked;
     var list = flightsData.filter(function(f) {{
@@ -2144,37 +2161,48 @@ function showFlightList() {{
         return g && !f.on_ground &&
             ((g.depCode === 'GMP' && g.arrCode === 'CJU') || (g.depCode === 'CJU' && g.arrCode === 'GMP'));
     }}).sort(function(a, b) {{ return (a.gw.arrPlan || '').localeCompare(b.gw.arrPlan || ''); }});
+    var total = list.length;
+    list = list.slice(0, 10);
 
-    var th = "padding:6px 4px;font-size:11px;color:#78909c;font-weight:600;border-bottom:1px solid #e0e0e0;text-align:center;";
+    var th = "padding:6px 4px;font-size:11px;color:#78909c;font-weight:600;border-bottom:1px solid #e0e0e0;text-align:center;position:sticky;top:0;background:#fff;";
     var td = "padding:8px 4px;font-size:13px;text-align:center;border-bottom:1px solid #f0f0f0;";
-    var html = "<div style='background:#1565c0;padding:12px 16px;'>";
-    html += "<div style='font-size:16px;font-weight:900;color:#fff;'>김포↔제주 비행 중 (" + list.length + "편)</div>";
+    var html = "<div style='background:#1565c0;padding:10px 16px;'>";
+    html += "<div style='font-size:15px;font-weight:900;color:#fff;'>김포↔제주 비행 중 (" + total + "편" + (total > 10 ? ", 도착 빠른 10편" : "") + ")</div>";
     html += "<div style='font-size:11px;color:rgba(255,255,255,0.85);margin-top:2px;'>지도에서 비행기를 누르거나 아래 줄을 선택하세요</div></div>";
     if(list.length === 0) {{
-        html += "<div style='text-align:center;padding:24px 14px;color:#78909c;font-size:13px;'>지금 비행 중인 김포↔제주 편이 없어요</div>";
+        html += "<div style='text-align:center;padding:18px 14px;color:#78909c;font-size:13px;'>지금 비행 중인 김포↔제주 편이 없어요</div>";
     }} else {{
-        html += "<table style='width:100%;border-collapse:collapse;'>";
+        html += "<div class='list-scroll'><table style='width:100%;border-collapse:collapse;'>";
         html += "<tr><th style='" + th + "'>편명</th><th style='" + th + "'>구간</th><th style='" + th + "'>예정 도착</th>" +
                 (showMl ? "<th style='" + th + "color:#e65100;'>ML 예측</th>" : "") + "</tr>";
         list.forEach(function(f) {{
             var g = f.gw;
-            html += "<tr class='sw-row' title='" + esc(f.callsign) + "' onclick='window._selectFlight(this)'>";
+            html += "<tr class='sw-row' title='" + esc(f.callsign) + "' onclick='window._selectFlight(this)'" +
+                    (f.callsign === selectedCallsign ? " style='background:#e3f2fd;'" : "") + ">";
             html += "<td style='" + td + "font-weight:700;color:#1565c0;'>" + esc(f.flightNo || f.callsign) + "</td>";
             html += "<td style='" + td + "font-size:12px;color:#546e7a;'>" + (g.depCode === 'GMP' ? "김포→제주" : "제주→김포") + "</td>";
             html += "<td style='" + td + "'>" + (fmtTime(g.arrEst || g.arrPlan) || "—") + "</td>";
             if(showMl) html += "<td style='" + td + "color:#e65100;font-weight:700;'>" + (f.ml ? fmtTime(f.ml.eta) : "—") + "</td>";
             html += "</tr>";
         }});
-        html += "</table>";
+        html += "</table></div>";
     }}
-    infoPanel.innerHTML = html;
+    var sc = listEl.querySelector('.list-scroll');
+    var keepTop = sc ? sc.scrollTop : 0;   // 다시 그려도 목록 스크롤 위치 유지
+    listEl.innerHTML = html;
+    sc = listEl.querySelector('.list-scroll');
+    if(sc) sc.scrollTop = keepTop;
 }}
 
 // 패널 다시 그리기: 선택된 비행기가 있으면 상세, 없으면(또는 사라졌으면) 목록
+// → 목록은 항상 위에, 아래는 선택한 비행기 상세 또는 안내
 function refreshSidePanel() {{
     var fd = selectedCallsign && flightsData.find(function(f) {{ return f.callsign === selectedCallsign; }});
+    if(!fd) selectedCallsign = '';
+    showFlightList();
     if(fd) showInfoPanel(fd);
-    else {{ selectedCallsign = ''; showFlightList(); }}
+    else detailEl.innerHTML = "<div style='text-align:center;padding:40px 20px;color:#90a4ae;font-size:13px;line-height:1.7;'>" +
+        "✈️<br>지도에서 비행기나 위 목록의 편을 선택하면<br>운항 정보와 ML 예측이 여기에 표시돼요</div>";
 }}
 
 function fmtTime(t) {{
@@ -2258,8 +2286,7 @@ function showInfoPanel(f) {{
     html += "<div style='font-size:13px;color:#546e7a;text-align:center;padding-top:2px;'>비행속도 <b style='color:#1565c0;'>" + spdKts.toLocaleString() + " kts</b> &nbsp;·&nbsp; 비행고도 <b style='color:#1565c0;'>" + altFt.toLocaleString() + " ft</b></div>";
     html += "</div>";
 
-    infoPanel.innerHTML = html;
-    infoPanel.style.display = "block";
+    detailEl.innerHTML = html;
 }}
 
 // ── selectFlight 확장: 패널 + ADS-B 기반 항적 ──
@@ -2271,10 +2298,11 @@ selectFlight = function(callsign) {{
     if(!fd) return;
 
     // 팝업: Python에서 붙인 공항공사 GW 운항정보(fd.gw) 사용
-    showInfoPanel(fd);
+    // → 목록 강조도 함께 갱신되도록 패널 전체 다시 그림
+    refreshSidePanel();
 
 }};
-showFlightList();  // 처음엔 김포↔제주 비행 중 목록
+refreshSidePanel();  // 처음엔 김포↔제주 비행 중 목록 + 선택 안내
 </script>
 </body>
 </html>
@@ -2289,43 +2317,8 @@ st.components.v1.html(st.session_state["_map_html"], height=760, scrolling=False
 _live_json = json.dumps({"flights": flights_js, "weather": weather_js, "radar": radar_img_url}, ensure_ascii=False)
 st.html(f'<div id="sw-live" style="display:none">{html.escape(_live_json)}</div>')
 
-# ── 0 Layer: 전체 항공기 현황 ──
+# ── 0 Layer: 전체 항공기 현황 ── → 상단 제목줄로 이동(카드 영역 삭제, 평균 고도·속도 제외)
 st.markdown("---")
-st.markdown('<div class="section-title">📡 전체 항공기 현황</div>', unsafe_allow_html=True)
-st.markdown(f"""
-<div class="dash-grid">
-    <div class="dash-card" style="--accent:#4fc3f7;">
-        <div class="dv">{len(flights)}</div>
-        <div class="dl">총 추적</div>
-        <div class="ds">adsb.lol · 60초 갱신</div>
-    </div>
-    <div class="dash-card" style="--accent:#81c784;">
-        <div class="dv">{len(airborne)}</div>
-        <div class="dl">공중 비행</div>
-        <div class="ds">현재 비행 중</div>
-    </div>
-    <div class="dash-card" style="--accent:#ffb74d;">
-        <div class="dv">{len(on_ground)}</div>
-        <div class="dl">지상 대기</div>
-        <div class="ds">공항 계류 중</div>
-    </div>
-    <div class="dash-card" style="--accent:#ce93d8;">
-        <div class="dv">{len(identified)}</div>
-        <div class="dl">편명 식별</div>
-        <div class="ds">ADS-B 수신</div>
-    </div>
-    <div class="dash-card" style="--accent:#80cbc4;">
-        <div class="dv">{avg_alt:,.0f}m</div>
-        <div class="dl">평균 고도</div>
-        <div class="ds">{avg_alt*3.28084:,.0f} ft</div>
-    </div>
-    <div class="dash-card" style="--accent:#f48fb1;">
-        <div class="dv">{avg_spd:.0f}</div>
-        <div class="dl">평균 속도</div>
-        <div class="ds">km/h</div>
-    </div>
-</div>
-""", unsafe_allow_html=True)
 
 ai_analysis_panel()  # 지도 아래 배치
 

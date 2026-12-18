@@ -1110,7 +1110,7 @@ st.markdown(f"""
 <div class="sky-header">
     <div style="font-size:2.2rem;filter:drop-shadow(0 0 8px #4fc3f7);">✈️</div>
     <div style="flex:1;">
-        <h1>SKYWATCH</h1>
+        <h1>SKYWATCH <span style="font-size:0.8rem;font-weight:600;color:#ffb74d;border:1px solid #ffb74d;border-radius:12px;padding:2px 10px;margin-left:10px;letter-spacing:0;vertical-align:middle;">Machine Learning 도착 예측 · 연구용</span></h1>
         <span>총 <b>{len(flights)}</b>대 &nbsp;·&nbsp; 공중 {len(airborne)} / 지상 {len(on_ground)} &nbsp;·&nbsp; 편명 식별 {len(identified)} &nbsp;·&nbsp; {now_str} KST</span>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">{src_badges}</div>
     </div>
@@ -1487,20 +1487,21 @@ map_html = f"""
 <div id="infoPanel"><div id="flightList"></div><div id="flightDetail"></div></div>
 
 <script>
-var map = L.map('map', {{zoomControl:true, scrollWheelZoom:false}}).setView([36.5, 127.5], 7);  // 휠 확대·축소 끔 → +/− 버튼만
+var map = L.map('map', {{zoomControl:true, scrollWheelZoom:false, zoomSnap:0.5}}).setView([36.5, 127.5], 7);  // 휠 확대·축소 끔 → +/− 버튼만
 // 처음 화면: 한반도 남쪽, 김포~제주 노선 위주
-map.fitBounds([[33.1, 125.0], [37.9, 129.6]]);
+// → 창 크기에 따라 달라지던 fitBounds 대신 고정(중심·줌 7.5: 높이 760px에 김포~제주가 세로로 가득)
+map.setView([35.5, 127.4], 7.5);
 
 // 60초 새로고침 후에도 보던 위치·줌 유지
 // (저장 키 _v2: 예전 키에 남은 전국 보기 대신 새 기본 화면부터 시작)
 try {{
-    var savedView = JSON.parse(sessionStorage.getItem('sw_map_view_v2') || 'null');
+    var savedView = JSON.parse(sessionStorage.getItem('sw_map_view_v3') || 'null');  // v3: 고정 기본 화면으로 다시 시작
     if(savedView) map.setView([savedView.lat, savedView.lng], savedView.zoom);
 }} catch(e) {{}}
 map.on('moveend', function() {{
     try {{
         var c = map.getCenter();
-        sessionStorage.setItem('sw_map_view_v2', JSON.stringify({{lat:c.lat, lng:c.lng, zoom:map.getZoom()}}));
+        sessionStorage.setItem('sw_map_view_v3', JSON.stringify({{lat:c.lat, lng:c.lng, zoom:map.getZoom()}}));
     }} catch(e) {{}}
 }});
 
@@ -1872,6 +1873,24 @@ window._selectFlight = function(el) {{
     selectFlight(el.getAttribute('title') || '');
 }};
 
+// 상위 페이지 편명 입력창에 채우고 검색 버튼 한 번 누름. 첫 로드 때 입력창이 아직 없으면 1초 간격으로 재시도
+function fillSearch(fillNo, tries) {{
+    try {{
+        var inp = window.parent.document.querySelector('input[aria-label="편명 입력"]');
+        if(!inp) {{
+            if(tries > 0) setTimeout(function() {{ fillSearch(fillNo, tries - 1); }}, 1000);
+            return;
+        }}
+        var setter = Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype, 'value').set;
+        setter.call(inp, fillNo);
+        inp.dispatchEvent(new window.parent.Event('input', {{bubbles: true}}));
+        // → 선택하면 검색 버튼도 한 번 자동으로 누름 (입력값 반영 뒤 클릭)
+        var form = inp.closest('[data-testid="stForm"]');
+        var btn = form && form.querySelector('button');
+        if(btn) setTimeout(function() {{ btn.click(); }}, 100);
+    }} catch(e) {{}}
+}}
+
 function selectFlight(callsign) {{
     // 이전 선택 해제
     if(selectedCallsign && planes[selectedCallsign]) {{
@@ -1890,16 +1909,8 @@ function selectFlight(callsign) {{
     }} catch(e) {{}}
     // parent query param도 병행 (폴백)
     // → 60초 자동 갱신 때 검색이 자동 실행돼서 중단. 대신 상위 페이지의 편명 입력창에 직접 채움 (검색은 사용자가 버튼으로)
-    try {{
-        var fd0 = flightsData.find(function(f) {{ return f.callsign === callsign; }});
-        var fillNo = (fd0 && fd0.flightNo) || callsign;
-        var inp = window.parent.document.querySelector('input[aria-label="편명 입력"]');
-        if(inp) {{
-            var setter = Object.getOwnPropertyDescriptor(window.parent.HTMLInputElement.prototype, 'value').set;
-            setter.call(inp, fillNo);
-            inp.dispatchEvent(new window.parent.Event('input', {{bubbles: true}}));
-        }}
-    }} catch(e) {{}}
+    var fd0 = flightsData.find(function(f) {{ return f.callsign === callsign; }});
+    fillSearch((fd0 && fd0.flightNo) || callsign, 5);
     var notice = document.getElementById('clickNotice');
     notice.innerHTML = '✈️ <b>' + callsign + '</b> 클릭됨 — 아래 검색창에 편명이 입력됩니다';
     notice.style.display = 'block';
@@ -2147,13 +2158,6 @@ drawWeather();
 var listEl = document.getElementById('flightList');
 var detailEl = document.getElementById('flightDetail');
 
-function closeInfoPanel() {{
-    var p = planes[selectedCallsign];
-    if(p) p.marker.setIcon(getPlaneIcon(p.heading, getColor(p.altitude, p.on_ground), false, p.on_ground));
-    selectedCallsign = '';
-    refreshSidePanel();
-}}
-
 // 선택 없을 때: 지금 떠 있는 김포↔제주 편 목록 (예정 도착순), 줄 클릭 → 그 비행기 선택
 // → 항상 위쪽에 표시, 최대 10편, 선택된 편은 강조
 function showFlightList() {{
@@ -2175,12 +2179,15 @@ function showFlightList() {{
         html += "<div style='text-align:center;padding:18px 14px;color:#78909c;font-size:13px;'>지금 비행 중인 김포↔제주 편이 없어요</div>";
     }} else {{
         html += "<div class='list-scroll'><table style='width:100%;border-collapse:collapse;'>";
-        html += "<tr><th style='" + th + "'>편명</th><th style='" + th + "'>구간</th><th style='" + th + "'>예정 도착</th>" +
+        html += "<tr><th style='" + th + "width:26px;'></th><th style='" + th + "'>편명</th><th style='" + th + "'>구간</th><th style='" + th + "'>예정 도착</th>" +
                 (showMl ? "<th style='" + th + "color:#e65100;'>ML 예측</th>" : "") + "</tr>";
         list.forEach(function(f) {{
             var g = f.gw;
             html += "<tr class='sw-row' title='" + esc(f.callsign) + "' onclick='window._selectFlight(this)'" +
                     (f.callsign === selectedCallsign ? " style='background:#e3f2fd;'" : "") + ">";
+            // 라디오 버튼: 표시용(클릭은 줄 전체가 받음)
+            html += "<td style='" + td + "padding:8px 0 8px 8px;'><input type='radio' name='swsel' style='accent-color:#1565c0;pointer-events:none;margin:0;'" +
+                    (f.callsign === selectedCallsign ? " checked" : "") + "></td>";
             html += "<td style='" + td + "font-weight:700;color:#1565c0;'>" + esc(f.flightNo || f.callsign) + "</td>";
             html += "<td style='" + td + "font-size:12px;color:#546e7a;'>" + (g.depCode === 'GMP' ? "김포→제주" : "제주→김포") + "</td>";
             html += "<td style='" + td + "'>" + (fmtTime(g.arrEst || g.arrPlan) || "—") + "</td>";
@@ -2194,6 +2201,7 @@ function showFlightList() {{
     listEl.innerHTML = html;
     sc = listEl.querySelector('.list-scroll');
     if(sc) sc.scrollTop = keepTop;
+    return list.length ? list[0].callsign : '';   // 맨 위 편 (자동 선택용)
 }}
 
 // 패널 다시 그리기: 선택된 비행기가 있으면 상세, 없으면(또는 사라졌으면) 목록
@@ -2201,7 +2209,9 @@ function showFlightList() {{
 function refreshSidePanel() {{
     var fd = selectedCallsign && flightsData.find(function(f) {{ return f.callsign === selectedCallsign; }});
     if(!fd) selectedCallsign = '';
-    showFlightList();
+    var top = showFlightList();
+    // 선택이 없으면(처음 열 때, 선택한 편이 착륙해 사라졌을 때) 목록 맨 위 편을 자동 선택 → 검색까지 실행
+    if(!fd && top) {{ selectFlight(top); return; }}
     if(fd) showInfoPanel(fd);
     else detailEl.innerHTML = "<div style='text-align:center;padding:40px 20px;color:#90a4ae;font-size:13px;line-height:1.7;'>" +
         "✈️<br>지도에서 비행기나 위 목록의 편을 선택하면<br>운항 정보와 ML 예측이 여기에 표시돼요</div>";
@@ -2242,7 +2252,7 @@ function showInfoPanel(f) {{
     html += "<div style='background:" + al.color + ";padding:12px 16px;display:flex;align-items:center;justify-content:space-between;'>";
     html += "<div><div style='font-size:20px;font-weight:900;color:#fff;letter-spacing:1px;'>" + esc(no) + "</div>";
     if(airline) html += "<div style='font-size:12px;color:rgba(255,255,255,0.9);margin-top:2px;'>" + esc(airline) + "</div>";
-    html += "</div><span style='cursor:pointer;color:rgba(255,255,255,0.85);font-size:20px;line-height:1;' onclick='closeInfoPanel()'>✕</span></div>";
+    html += "</div></div>";  // ✕(선택 해제) 제거: 라디오 방식이라 항상 한 편 선택
     html += "<div style='padding:14px 16px;'>";
 
     if(g) {{
@@ -2310,7 +2320,8 @@ refreshSidePanel();  // 처음엔 김포↔제주 비행 중 목록 + 선택 안
 </html>
 """
 # 깜박임 방지: 지도 iframe은 경로선·날씨 표시가 바뀔 때만 새로 만듦
-_map_key = (route_json, show_weather)
+# → 경로선(routeData)은 지도 JS에서 실제로 그리지 않아 제외: 검색할 때마다 지도가 다시 만들어지는 것 방지
+_map_key = (show_weather,)
 if st.session_state.get("_map_key") != _map_key:
     st.session_state["_map_key"] = _map_key
     st.session_state["_map_html"] = map_html
@@ -2347,7 +2358,7 @@ def bottom_panel():
 
     with col_l:
         st.markdown('<div class="section-title">🔍 편명 검색</div>', unsafe_allow_html=True)
-        st.markdown('<div class="click-hint">💡 지도에서 항공기를 클릭하면 편명이 입력돼요 · 🔍 검색을 눌러주세요</div>', unsafe_allow_html=True)
+        st.markdown('<div class="click-hint">💡 지도나 오른쪽 목록에서 항공기를 선택하면 자동으로 검색돼요</div>', unsafe_allow_html=True)
 
         # form: 검색 버튼(또는 엔터)을 눌러야만 실행 — 지도 클릭으로 입력창 포커스가 빠져도 자동 검색 안 됨
         with st.form("search_form", border=False):

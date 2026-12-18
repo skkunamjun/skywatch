@@ -49,9 +49,10 @@ html, body, [class*="css"] {
     color: #e0e6f0;
 }
 /* 지도: 화면 폭 전체 + 화면 높이 75% (지도 iframe은 st.components.v1.html 하나뿐) */
+/* → 고정 760px로 변경: 75vh가 Streamlit이 잡은 자리(height 인자)보다 커지면 아래 카드와 겹침. height 인자와 같은 값 유지 */
 .block-container { padding: 4rem 1rem 1rem 1rem !important; max-width: 100% !important; }
 .block-container .sky-header { margin-bottom: 0.5rem; padding-top: 14px; padding-bottom: 14px; }
-iframe[srcdoc] { height: 75vh !important; }
+iframe[srcdoc] { height: 760px !important; }
 .sky-header {
     background: linear-gradient(90deg, #0d1b2a, #1a3a5c);
     border-bottom: 1px solid #1e3a5f;
@@ -761,12 +762,13 @@ def _fetch_gw_status(kind, airport_code, searchday):
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_gw_schedule():
-    """김포·제주 출발/도착편 → {정규화 편명: 운항정보}. 같은 편명이 여러 건이면 현재 시각에 가장 가까운 편"""
+    """김포·제주 출발/도착편 → {정규화 편명: 운항정보}. 같은 편명이 여러 건이면 현재 시각에 가장 가까운 편
+    → 김해·대구·청주·광주 추가(국내선). 소규모 공항 편은 대부분 김포·제주 경유라 이미 포함, API 일일 한도 때문에 6곳만"""
     now = datetime.now(KST)
     searchday = now.strftime("%Y%m%d")
     by_route = {}
     for kind in ("depart", "arrival"):
-        for ap in ("GMP", "CJU"):
+        for ap in ("GMP", "CJU", "PUS", "TAE", "CJJ", "KWJ"):
             try:
                 items = _fetch_gw_status(kind, ap, searchday)
             except Exception as e:
@@ -799,7 +801,7 @@ def get_gw_schedule():
     for rec in by_route.values():
         if rec["flightNo"] not in schedule or gap_sec(rec) < gap_sec(schedule[rec["flightNo"]]):
             schedule[rec["flightNo"]] = rec
-    print(f"[GW status] 김포·제주 운항편 {len(schedule)}편 로딩")
+    print(f"[GW status] 국내 6개 공항 운항편 {len(schedule)}편 로딩")
     return schedule
 
 @st.cache_data(ttl=300)
@@ -1246,7 +1248,7 @@ for f in flights:
             "origLon": orig_info.get("lon"),
             "destLat": dest_info.get("lat"),
             "destLon": dest_info.get("lon"),
-            # 한국공항공사 GW 운항정보 (김포·제주 출도착편만, 없으면 None)
+            # 한국공항공사 GW 운항정보 (김포·제주 출도착편만, 없으면 None) → 김포·제주·김해·대구·청주·광주 국내선
             "flightNo": flight_no,
             "gw": gw_schedule.get(flight_no),
             "ml": ml_eta.predict(gw_schedule.get(flight_no), gw_schedule, datetime.now(KST).replace(tzinfo=None)),
@@ -1373,7 +1375,9 @@ map_html = f"""
             z-index:500;
             border-radius:12px;
         }}
-        .map-wrap {{ position:relative; width:100%; height:100vh; border-radius:12px; overflow:hidden; }}
+        /* 분할 화면: 왼쪽 지도(flex:1) + 오른쪽 운항 정보 패널(#infoPanel, 350px) */
+        .map-wrap {{ position:relative; flex:1; min-width:0; height:100vh; border-radius:12px; overflow:hidden; }}
+        #infoPanel {{ flex:0 0 350px; height:100vh; background:#fff; border-radius:12px; font-family:Arial,sans-serif; color:#263238; overflow-y:auto; }}
         .weather-label {{
             background: rgba(255,255,255,0.88);
             border: 1px solid #b0c8e0;
@@ -1440,7 +1444,7 @@ map_html = f"""
         }}
     </style>
 </head>
-<body style="margin:0;padding:0;background:#0d1b2a;overflow:hidden;">
+<body style="margin:0;padding:0;background:#0d1b2a;overflow:hidden;display:flex;gap:8px;">
 <div class="map-wrap">
     <div id="map"></div>
     <canvas id="weatherCanvas"></canvas>
@@ -1462,19 +1466,23 @@ map_html = f"""
     </div>
     <div id="clickNotice">✈️ 편명 검색창에 자동 입력됩니다!</div>
 </div>
+<div id="infoPanel"></div>
 
 <script>
 var map = L.map('map', {{zoomControl:true}}).setView([36.5, 127.5], 7);
+// 처음 화면: 한반도 남쪽, 김포~제주 노선 위주
+map.fitBounds([[33.1, 125.0], [37.9, 129.6]]);
 
 // 60초 새로고침 후에도 보던 위치·줌 유지
+// (저장 키 _v2: 예전 키에 남은 전국 보기 대신 새 기본 화면부터 시작)
 try {{
-    var savedView = JSON.parse(sessionStorage.getItem('sw_map_view') || 'null');
+    var savedView = JSON.parse(sessionStorage.getItem('sw_map_view_v2') || 'null');
     if(savedView) map.setView([savedView.lat, savedView.lng], savedView.zoom);
 }} catch(e) {{}}
 map.on('moveend', function() {{
     try {{
         var c = map.getCenter();
-        sessionStorage.setItem('sw_map_view', JSON.stringify({{lat:c.lat, lng:c.lng, zoom:map.getZoom()}}));
+        sessionStorage.setItem('sw_map_view_v2', JSON.stringify({{lat:c.lat, lng:c.lng, zoom:map.getZoom()}}));
     }} catch(e) {{}}
 }});
 
@@ -1712,11 +1720,7 @@ document.getElementById('showWind').addEventListener('change', function() {{
 
 // ── 운항정보 / ML 예측 체크박스: 열려 있는 팝업을 바로 다시 그림 ──
 ['showGw', 'showMl'].forEach(function(id) {{
-    document.getElementById(id).addEventListener('change', function() {{
-        if(infoPanel.style.display !== 'block' || !selectedCallsign) return;
-        var fd = flightsData.find(function(f) {{ return f.callsign === selectedCallsign; }});
-        if(fd) showInfoPanel(fd);
-    }});
+    document.getElementById(id).addEventListener('change', function() {{ refreshSidePanel(); }});
 }});
 
 // ── 항공기 ──
@@ -1955,6 +1959,7 @@ setInterval(function() {{
         var live = JSON.parse(_lastLiveText);
         flightsData = live.flights;
         updateFlights(flightsData);
+        refreshSidePanel();
         weatherData = live.weather;
         rainZones = calcRainZones(weatherData);
         calcAvgWind(weatherData);
@@ -2119,31 +2124,56 @@ function drawWeather() {{
 drawWeather();
 
 // ── 지도 내 미니 정보 패널 (클릭 시 즉시 표시) ──
-var infoPanel = document.createElement('div');
-infoPanel.id = 'infoPanel';
-infoPanel.style.cssText = [
-    'position:absolute',
-    'top:10px',
-    'right:10px',
-    'z-index:2000',
-    'background:#ffffff',
-    'border:none',
-    'border-radius:14px',
-    'padding:0',
-    'width:320px',
-    'max-width:320px',
-    'display:none',
-    'font-family:Arial,sans-serif',
-    'box-shadow:0 8px 32px rgba(0,0,0,0.22)',
-    'color:#263238',
-    'overflow:hidden',
-    'max-height:700px'
-].join(';');
-document.querySelector('.map-wrap').appendChild(infoPanel);
+// → 분할 화면: 지도 오른쪽 고정 패널(HTML·CSS에 미리 배치 → 지도 크기 계산이 처음부터 맞음). 선택 없으면 김포↔제주 비행 중 목록
+var infoPanel = document.getElementById('infoPanel');
 
 function closeInfoPanel() {{
-    document.getElementById('infoPanel').style.display = 'none';
+    var p = planes[selectedCallsign];
+    if(p) p.marker.setIcon(getPlaneIcon(p.heading, getColor(p.altitude, p.on_ground), false, p.on_ground));
     selectedCallsign = '';
+    showFlightList();
+}}
+
+// 선택 없을 때: 지금 떠 있는 김포↔제주 편 목록 (예정 도착순), 줄 클릭 → 그 비행기 선택
+function showFlightList() {{
+    var showMl = document.getElementById('showMl').checked;
+    var list = flightsData.filter(function(f) {{
+        var g = f.gw;
+        return g && !f.on_ground &&
+            ((g.depCode === 'GMP' && g.arrCode === 'CJU') || (g.depCode === 'CJU' && g.arrCode === 'GMP'));
+    }}).sort(function(a, b) {{ return (a.gw.arrPlan || '').localeCompare(b.gw.arrPlan || ''); }});
+
+    var th = "padding:6px 4px;font-size:11px;color:#78909c;font-weight:600;border-bottom:1px solid #e0e0e0;text-align:center;";
+    var td = "padding:8px 4px;font-size:13px;text-align:center;border-bottom:1px solid #f0f0f0;";
+    var html = "<div style='background:#1565c0;padding:12px 16px;'>";
+    html += "<div style='font-size:16px;font-weight:900;color:#fff;'>김포↔제주 비행 중 (" + list.length + "편)</div>";
+    html += "<div style='font-size:11px;color:rgba(255,255,255,0.85);margin-top:2px;'>지도에서 비행기를 누르거나 아래 줄을 선택하세요</div></div>";
+    if(list.length === 0) {{
+        html += "<div style='text-align:center;padding:24px 14px;color:#78909c;font-size:13px;'>지금 비행 중인 김포↔제주 편이 없어요</div>";
+    }} else {{
+        html += "<table style='width:100%;border-collapse:collapse;'>";
+        html += "<tr><th style='" + th + "'>편명</th><th style='" + th + "'>구간</th><th style='" + th + "'>예정 도착</th>" +
+                (showMl ? "<th style='" + th + "color:#e65100;'>ML 예측</th>" : "") + "</tr>";
+        list.forEach(function(f) {{
+            var g = f.gw;
+            html += "<tr style='cursor:pointer;' title='" + esc(f.callsign) + "' onclick='window._selectFlight(this)'" +
+                    " onmouseover=\"this.style.background='#f0f7ff'\" onmouseout=\"this.style.background=''\">";
+            html += "<td style='" + td + "font-weight:700;color:#1565c0;'>" + esc(f.flightNo || f.callsign) + "</td>";
+            html += "<td style='" + td + "font-size:12px;color:#546e7a;'>" + (g.depCode === 'GMP' ? "김포→제주" : "제주→김포") + "</td>";
+            html += "<td style='" + td + "'>" + (fmtTime(g.arrEst || g.arrPlan) || "—") + "</td>";
+            if(showMl) html += "<td style='" + td + "color:#e65100;font-weight:700;'>" + (f.ml ? fmtTime(f.ml.eta) : "—") + "</td>";
+            html += "</tr>";
+        }});
+        html += "</table>";
+    }}
+    infoPanel.innerHTML = html;
+}}
+
+// 패널 다시 그리기: 선택된 비행기가 있으면 상세, 없으면(또는 사라졌으면) 목록
+function refreshSidePanel() {{
+    var fd = selectedCallsign && flightsData.find(function(f) {{ return f.callsign === selectedCallsign; }});
+    if(fd) showInfoPanel(fd);
+    else {{ selectedCallsign = ''; showFlightList(); }}
 }}
 
 function fmtTime(t) {{
@@ -2216,6 +2246,9 @@ function showInfoPanel(f) {{
                     m.prev + "분 · 평균 오차 약 " + m.mae + "분" + (m.known_airline ? "" : " · 학습에 없는 항공사") + "</div>";
             html += "<div style='font-size:11px;color:#78909c;margin-top:2px;'>공식 안내(공항·항공사)를 우선해 주세요</div>";
             html += "</div>";
+        }} else if(document.getElementById('showMl').checked &&
+                  !((g.depCode === 'GMP' && g.arrCode === 'CJU') || (g.depCode === 'CJU' && g.arrCode === 'GMP'))) {{
+            html += "<div style='font-size:11px;color:#78909c;background:#f5f5f5;border-radius:8px;padding:8px 10px;margin-bottom:12px;'>ⓘ ML 도착 예측은 김포↔제주 노선만 제공돼요 (연구용 시험)</div>";
         }}
     }} else if(showGw) {{
         html += "<div style='text-align:center;padding:14px;margin-bottom:12px;background:#f5f5f5;border-radius:8px;color:#78909c;font-size:13px;'>운항정보 없음</div>";
@@ -2240,6 +2273,7 @@ selectFlight = function(callsign) {{
     showInfoPanel(fd);
 
 }};
+showFlightList();  // 처음엔 김포↔제주 비행 중 목록
 </script>
 </body>
 </html>
@@ -2249,7 +2283,7 @@ _map_key = (route_json, show_weather)
 if st.session_state.get("_map_key") != _map_key:
     st.session_state["_map_key"] = _map_key
     st.session_state["_map_html"] = map_html
-st.components.v1.html(st.session_state["_map_html"], height=700, scrolling=False)  # 실제 높이는 상단 CSS(75vh)
+st.components.v1.html(st.session_state["_map_html"], height=760, scrolling=False)  # 실제 높이는 상단 CSS(75vh) → 760px, 같은 값 유지
 # 60초마다 바뀌는 항공기·날씨·레이더는 숨은 칸으로 전달 → 지도 JS가 읽어 그 부분만 갱신
 _live_json = json.dumps({"flights": flights_js, "weather": weather_js, "radar": radar_img_url}, ensure_ascii=False)
 st.html(f'<div id="sw-live" style="display:none">{html.escape(_live_json)}</div>')

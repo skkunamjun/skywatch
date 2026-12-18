@@ -53,6 +53,8 @@ html, body, [class*="css"] {
 .block-container { padding: 4rem 1rem 1rem 1rem !important; max-width: 100% !important; }
 .block-container .sky-header { margin-bottom: 0.5rem; padding-top: 14px; padding-bottom: 14px; }
 iframe[srcdoc] { height: 760px !important; }
+/* 60초 자동 갱신(재실행) 중 Streamlit이 이전 화면을 흐리게(stale) 처리하는 효과 끔 */
+[data-testid="stElementContainer"][data-stale="true"] { opacity: 1 !important; transition: none !important; }
 .sky-header {
     background: linear-gradient(90deg, #0d1b2a, #1a3a5c);
     border-bottom: 1px solid #1e3a5f;

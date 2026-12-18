@@ -55,6 +55,8 @@ html, body, [class*="css"] {
 iframe[srcdoc] { height: 760px !important; }
 /* 60초 자동 갱신(재실행) 중 Streamlit이 이전 화면을 흐리게(stale) 처리하는 효과 끔 */
 [data-testid="stElementContainer"][data-stale="true"] { opacity: 1 !important; transition: none !important; }
+/* 지도용 숨은 데이터 칸(#sw-live)이 자리(빈 공간)를 차지하지 않게 — DOM에는 남아 지도 JS가 읽음 */
+[data-testid="stElementContainer"]:has(#sw-live) { display: none !important; }
 .sky-header {
     background: linear-gradient(90deg, #0d1b2a, #1a3a5c);
     border-bottom: 1px solid #1e3a5f;
@@ -2262,10 +2264,11 @@ function showInfoPanel(f) {{
     var spdKts = Math.round((f.speed || 0) / 1.852);
 
     var html = "";
-    html += "<div style='background:" + al.color + ";padding:12px 16px;display:flex;align-items:center;justify-content:space-between;'>";
-    html += "<div><div style='font-size:20px;font-weight:900;color:#fff;letter-spacing:1px;'>" + esc(no) + "</div>";
-    if(airline) html += "<div style='font-size:12px;color:rgba(255,255,255,0.9);margin-top:2px;'>" + esc(airline) + "</div>";
-    html += "</div></div>";  // ✕(선택 해제) 제거: 라디오 방식이라 항상 한 편 선택
+    // 헤더 한 줄: 편명 [항공사] (높이 축소)
+    html += "<div style='background:" + al.color + ";padding:8px 14px;'>";
+    html += "<span style='font-size:17px;font-weight:900;color:#fff;letter-spacing:1px;'>" + esc(no) + "</span>";
+    if(airline) html += "<span style='font-size:13px;color:rgba(255,255,255,0.9);margin-left:6px;'>[" + esc(airline) + "]</span>";
+    html += "</div>";  // ✕(선택 해제) 제거: 라디오 방식이라 항상 한 편 선택
     html += "<div style='padding:14px 16px;'>";
 
     if(g) {{
@@ -2374,7 +2377,7 @@ _live_json = json.dumps({"flights": flights_js, "weather": weather_js, "radar": 
 st.html(f'<div id="sw-live" style="display:none">{html.escape(_live_json)}</div>')
 
 # ── 0 Layer: 전체 항공기 현황 ── → 상단 제목줄로 이동(카드 영역 삭제, 평균 고도·속도 제외)
-st.markdown("---")
+# st.markdown("---")  # 지도와 편명 검색 사이 빈 공간 줄이려고 구분선 제거
 
 # ai_analysis_panel()  # 지도 아래 배치 → 당분간 OFF (다시 켜려면 주석 해제 + 아래 배지 bool(ANTHROPIC_API_KEY)로 복구)
 
@@ -2384,7 +2387,7 @@ if url_flight and url_flight != st.session_state.get("_last_searched", ""):
     st.session_state.callsign_input = url_flight
     st.session_state["_auto_search"] = url_flight  # 자동검색 트리거
 
-st.markdown("---")
+# st.markdown("---")  # 편명 검색을 지도 바로 아래로 붙이려고 구분선 제거
 
 # ── 하단 4칸: @st.fragment로 분리 → 검색 시 지도 영역 재렌더링 없음 ──
 @st.fragment

@@ -1100,7 +1100,7 @@ src_badges = "".join([
     _src_badge("ADS-B · adsb.lol", bool(flights)),
     _src_badge("한국공항공사", bool(get_gw_schedule())),  # 캐시(5분)라 아래 지도용 호출과 중복 요청 없음
     _src_badge("기상청", any(w["temp"] is not None for w in weather_data)),
-    _src_badge("Claude AI", bool(ANTHROPIC_API_KEY)),
+    _src_badge("Claude AI", False),  # AI 분석 당분간 OFF (원래: bool(ANTHROPIC_API_KEY))
     _src_badge("OpenSky", False),
 ])
 
@@ -2320,7 +2320,7 @@ st.html(f'<div id="sw-live" style="display:none">{html.escape(_live_json)}</div>
 # ── 0 Layer: 전체 항공기 현황 ── → 상단 제목줄로 이동(카드 영역 삭제, 평균 고도·속도 제외)
 st.markdown("---")
 
-ai_analysis_panel()  # 지도 아래 배치
+# ai_analysis_panel()  # 지도 아래 배치 → 당분간 OFF (다시 켜려면 주석 해제 + 아래 배지 bool(ANTHROPIC_API_KEY)로 복구)
 
 # ── 지도 클릭 → 편명 자동 입력 처리 ──
 url_flight = st.query_params.get("flight", "")

@@ -5,7 +5,7 @@ import json
 import os
 import math
 import html
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from flight_id import candidate_callsigns, normalize_flight_id
@@ -1230,6 +1230,18 @@ def apt_ko(code):
     return AIRPORT_KO.get(str(code).upper(), code or "")
 
 gw_schedule = get_gw_schedule()
+
+# SkyWatch ETA(팝업 ML 표용): 하단 '비행 진행률'과 같은 거리÷속도 계산(calc_flight_progress) 재사용
+# 시각은 KST로 직접 계산 (calc_flight_progress의 eta_time은 서버 시간대 기준이라 클라우드(UTC)에서 어긋남)
+_APT_BY_IATA = {a["iata"]: a for a in AIRPORTS}
+def _sw_eta(lat, lon, g, spd_kmh):
+    if not g:
+        return None
+    prog = calc_flight_progress(lat, lon, _APT_BY_IATA.get(g.get("depCode")), _APT_BY_IATA.get(g.get("arrCode")), spd_kmh)
+    if not prog or prog["eta_min"] is None:
+        return None
+    return (datetime.now(KST) + timedelta(minutes=prog["eta_min"])).strftime("%H:%M")
+
 flights_js = []
 for f in flights:
     try:
@@ -1264,6 +1276,7 @@ for f in flights:
             "flightNo": flight_no,
             "gw": gw_schedule.get(flight_no),
             "ml": ml_eta.predict(gw_schedule.get(flight_no), gw_schedule, datetime.now(KST).replace(tzinfo=None)),
+            "swEta": _sw_eta(lat, lon, gw_schedule.get(flight_no), (f[9] or 0) * 3.6),
         })
     except:
         pass
@@ -2279,13 +2292,39 @@ function showInfoPanel(f) {{
         html += "</table>";
         var m = document.getElementById('showMl').checked ? f.ml : null;
         if(m) {{
-            var sign = m.delay < 0 ? "−" : "+";
+            // 표 형식: 구분 | SkyWatch ETA | 머신러닝 ETA(선형회귀·랜덤포레스트·XGBoost) | 공공데이터 ETA, 가장 이른 모델(pick) 주황 강조
+            var models = m.models || [];
+            var nowKst = new Date(Date.now() + 9 * 3600000).toISOString().substr(11, 5);   // 현재 시각(KST)
+            var mth = "padding:4px 2px;font-size:11px;color:#8d6e63;font-weight:600;border-bottom:1px solid #f1dcc3;text-align:center;line-height:1.25;";
+            var mtd = "padding:4px 2px;font-size:11px;color:#455a64;border-bottom:1px solid #f1dcc3;text-align:center;";
+            var hot = "color:#e65100;font-weight:700;";
+            var label = {{"선형회귀": "선형<br>회귀", "랜덤포레스트": "랜덤<br>포레스트", "XGBoost": "XG<br>Boost"}};
+            var cell = function(v, style) {{ return "<td style='" + mtd + (style || "") + "'>" + v + "</td>"; }};
+            var mcells = function(fn) {{
+                return models.map(function(md) {{ return cell(fn(md), md.name === m.pick ? hot : ""); }}).join("");
+            }};
+            var later = "<td colspan='" + (models.length + 2) + "' style='" + mtd + "color:#b0bec5;'>도착 후 표시</td>";
+
             html += "<div style='background:#fff4e5;border-radius:8px;padding:10px;margin-bottom:12px;'>";
             html += "<div style='font-size:17px;font-weight:700;color:#e65100;'>ML 예측 도착 " + fmtTime(m.eta) +
-                    " <span style='font-size:13px;'>(예정 " + sign + Math.abs(m.delay) + "분)</span></div>";
-            html += "<div style='font-size:11px;color:#78909c;margin-top:4px;'>연구용 시험 예측 · 기준 " + esc(m.basis) + "(도착 70분 전) · 같은 항공사 앞 편 지연 " +
-                    m.prev + "분 · 평균 오차 약 " + m.mae + "분" + (m.known_airline ? "" : " · 학습에 없는 항공사") + "</div>";
-            html += "<div style='font-size:11px;color:#78909c;margin-top:2px;'>공식 안내(공항·항공사)를 우선해 주세요</div>";
+                    " <span style='font-size:11px;font-weight:400;color:#8d6e63;'>(" + esc(m.pick) + " · 검증 평균 오차 " + m.mae + "분)</span></div>";
+            html += "<table style='width:100%;table-layout:fixed;border-collapse:collapse;margin-top:6px;word-break:keep-all;'>";
+            html += "<tr><th rowspan='2' style='" + mth + "width:54px;'>구분</th><th rowspan='2' style='" + mth + "'>SkyWatch<br>ETA</th>" +
+                    "<th colspan='" + models.length + "' style='" + mth + "'>머신러닝 ETA</th><th rowspan='2' style='" + mth + "'>공공데이터<br>ETA</th></tr>";
+            html += "<tr>" + models.map(function(md) {{
+                return "<th style='" + mth + (md.name === m.pick ? hot : "") + "'>" + (label[md.name] || esc(md.name)) + "</th>";
+            }}).join("") + "</tr>";
+            html += "<tr>" + cell("예측<br>기준시각", "color:#78909c;") + cell(nowKst) + mcells(function() {{ return esc(m.basis); }}) + cell(nowKst) + "</tr>";
+            html += "<tr>" + cell("예상<br>도착시각", "color:#78909c;") + cell(f.swEta ? esc(f.swEta) : "–") +
+                    mcells(function(md) {{ return fmtTime(md.eta); }}) + cell(fmtTime(g.arrEst || g.arrPlan) || "–") + "</tr>";
+            html += "<tr>" + cell("실제<br>도착시각", "color:#78909c;") + later + "</tr>";
+            html += "<tr>" + cell("예측오차", "color:#78909c;") + later + "</tr>";
+            html += "</table>";
+            html += "<div style='font-size:11px;color:#78909c;margin-top:6px;line-height:1.45;'>머신러닝은 도착 70분 전 정보로 계산 · 같은 항공사 앞 편 지연 " + m.prev + "분 · " +
+                    (models.length >= 3 ? "세 모델 중 가장 이른 시각 선택(714편 검증 " + m.mae + "분, 예정시각 " + m.base_mae + "분)"
+                                        : "선형회귀만 사용(트리 모델 파일을 읽지 못함)") +
+                    (m.known_airline ? "" : " · 학습 편수가 적은 항공사") + "</div>";
+            html += "<div style='font-size:11px;color:#78909c;margin-top:2px;'>연구용 시험 예측 — 공식 안내(공항·항공사)를 우선해 주세요</div>";
             html += "</div>";
         }} else if(document.getElementById('showMl').checked &&
                   !((g.depCode === 'GMP' && g.arrCode === 'CJU') || (g.depCode === 'CJU' && g.arrCode === 'GMP'))) {{

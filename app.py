@@ -2293,33 +2293,37 @@ function showInfoPanel(f) {{
         var m = document.getElementById('showMl').checked ? f.ml : null;
         if(m) {{
             // 표 형식: 구분 | SkyWatch ETA | 머신러닝 ETA(선형회귀·랜덤포레스트·XGBoost) | 공공데이터 ETA, 가장 이른 모델(pick) 주황 강조
+            // → 세로형: 행 = 방식(SkyWatch / 머신러닝 세 모델 / 공공데이터), 열 = 방식 | 계산 시점 | 예상 도착
             var models = m.models || [];
             var nowKst = new Date(Date.now() + 9 * 3600000).toISOString().substr(11, 5);   // 현재 시각(KST)
-            var mth = "padding:4px 2px;font-size:11px;color:#8d6e63;font-weight:600;border-bottom:1px solid #f1dcc3;text-align:center;line-height:1.25;";
-            var mtd = "padding:4px 2px;font-size:11px;color:#455a64;border-bottom:1px solid #f1dcc3;text-align:center;";
+            var vth = "padding:6px 8px;font-size:12px;color:#8d6e63;font-weight:600;border-bottom:1px solid #f1dcc3;";
+            var vtd = "padding:8px 8px;font-size:13px;color:#455a64;border-bottom:1px solid #f6e7d6;";
             var hot = "color:#e65100;font-weight:700;";
-            var label = {{"선형회귀": "선형<br>회귀", "랜덤포레스트": "랜덤<br>포레스트", "XGBoost": "XG<br>Boost"}};
-            var cell = function(v, style) {{ return "<td style='" + mtd + (style || "") + "'>" + v + "</td>"; }};
-            var mcells = function(fn) {{
-                return models.map(function(md) {{ return cell(fn(md), md.name === m.pick ? hot : ""); }}).join("");
+            var sub = function(t) {{ return " <span style='font-size:11px;color:#90a4ae;font-weight:400;'>" + t + "</span>"; }};
+            var vrow = function(name, basis, eta, bg, extra) {{
+                return "<tr style='background:" + (bg || "transparent") + ";'>" +
+                       "<td style='" + vtd + (extra || "") + "'>" + name + "</td>" +
+                       "<td style='" + vtd + "text-align:center;" + (extra || "") + "'>" + basis + "</td>" +
+                       "<td style='" + vtd + "text-align:center;" + (extra || "") + "'>" + eta + "</td></tr>";
             }};
-            var later = "<td colspan='" + (models.length + 2) + "' style='" + mtd + "color:#b0bec5;'>도착 후 표시</td>";
 
             html += "<div style='background:#fff4e5;border-radius:8px;padding:10px;margin-bottom:12px;'>";
             html += "<div style='font-size:17px;font-weight:700;color:#e65100;'>ML 예측 도착 " + fmtTime(m.eta) +
                     " <span style='font-size:11px;font-weight:400;color:#8d6e63;'>(" + esc(m.pick) + " · 검증 평균 오차 " + m.mae + "분)</span></div>";
-            html += "<table style='width:100%;table-layout:fixed;border-collapse:collapse;margin-top:6px;word-break:keep-all;'>";
-            html += "<tr><th rowspan='2' style='" + mth + "width:54px;'>구분</th><th rowspan='2' style='" + mth + "'>SkyWatch<br>ETA</th>" +
-                    "<th colspan='" + models.length + "' style='" + mth + "'>머신러닝 ETA</th><th rowspan='2' style='" + mth + "'>공공데이터<br>ETA</th></tr>";
-            html += "<tr>" + models.map(function(md) {{
-                return "<th style='" + mth + (md.name === m.pick ? hot : "") + "'>" + (label[md.name] || esc(md.name)) + "</th>";
-            }}).join("") + "</tr>";
-            html += "<tr>" + cell("예측<br>기준시각", "color:#78909c;") + cell(nowKst) + mcells(function() {{ return esc(m.basis); }}) + cell(nowKst) + "</tr>";
-            html += "<tr>" + cell("예상<br>도착시각", "color:#78909c;") + cell(f.swEta ? esc(f.swEta) : "–") +
-                    mcells(function(md) {{ return fmtTime(md.eta); }}) + cell(fmtTime(g.arrEst || g.arrPlan) || "–") + "</tr>";
-            html += "<tr>" + cell("실제<br>도착시각", "color:#78909c;") + later + "</tr>";
-            html += "<tr>" + cell("예측오차", "color:#78909c;") + later + "</tr>";
+            html += "<table style='width:100%;table-layout:fixed;border-collapse:collapse;margin-top:8px;word-break:keep-all;'>";
+            html += "<tr><th style='" + vth + "text-align:left;width:46%;'>방식</th><th style='" + vth + "text-align:center;'>계산 시점</th>" +
+                    "<th style='" + vth + "text-align:center;'>예상 도착</th></tr>";
+            html += vrow("SkyWatch" + sub("거리÷속도"), nowKst, f.swEta ? esc(f.swEta) : "–");
+            // '머신러닝 ETA' 묶음: 작은 구분 머리줄 + 연한 배경
+            html += "<tr><td colspan='3' style='padding:4px 8px;font-size:11px;font-weight:600;color:#8d6e63;background:#fde6c8;'>머신러닝 ETA" +
+                    sub("도착 70분 전 정보") + "</td></tr>";
+            models.forEach(function(md) {{
+                var isPick = md.name === m.pick;
+                html += vrow((isPick ? "● " : "&nbsp;&nbsp;&nbsp;") + esc(md.name), esc(m.basis), fmtTime(md.eta), "#fffaf3", isPick ? hot : "");
+            }});
+            html += vrow("공공데이터" + sub("공식"), nowKst, fmtTime(g.arrEst || g.arrPlan) || "–");
             html += "</table>";
+            html += "<div style='font-size:11px;color:#b0bec5;margin-top:4px;'>실제 도착·오차는 도착 후 표시</div>";
             html += "<div style='font-size:11px;color:#78909c;margin-top:6px;line-height:1.45;'>머신러닝은 도착 70분 전 정보로 계산 · 같은 항공사 앞 편 지연 " + m.prev + "분 · " +
                     (models.length >= 3 ? "세 모델 중 가장 이른 시각 선택(714편 검증 " + m.mae + "분, 예정시각 " + m.base_mae + "분)"
                                         : "선형회귀만 사용(트리 모델 파일을 읽지 못함)") +
